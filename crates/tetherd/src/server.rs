@@ -42,13 +42,15 @@ pub struct ServerState {
     /// Shared device-pairing state (host key, allowlist, active code).
     pub auth: Arc<tokio::sync::Mutex<PairingAuth>>,
     pub auth_policy: AuthPolicy,
-    /// Requested encoder bitrate (kbps); the WebRTC media pump's adaptive loop
-    /// writes it, the encode loop applies it. 0 = codec default.
-    pub bitrate: Arc<std::sync::atomic::AtomicU32>,
+    /// Joined by every session while it streams: what keeps capture running,
+    /// and how a session steers the shared encoder.
+    pub viewers: Arc<crate::viewers::Viewers>,
     /// Adaptive-bitrate ceiling (the configured `--bitrate-kbps`).
     pub bitrate_ceiling_kbps: u32,
     /// Up to `--max-controllers` sessions, shared across BOTH transports.
     pub controller_slots: Arc<tokio::sync::Semaphore>,
+    /// How many permits [`controller_slots`](Self::controller_slots) started with.
+    pub max_controllers: usize,
     /// The host's displays (active one flagged); republished on switch.
     pub displays: watch::Receiver<Vec<tether_protocol::DisplayInfo>>,
     /// Controller → capture thread: switch the active display.

@@ -12,10 +12,23 @@
 // introduces us.
 
 import { FrameReassembler, chunkFrame } from "./chunks";
-import { type ConnectionEvents, FILE_HIGH_WATER, type Transport } from "./connection";
+import {
+  CONNECT_TIMEOUT_MS,
+  type ConnectionEvents,
+  FILE_HIGH_WATER,
+  type LinkStats,
+  type Transport,
+} from "./connection";
 import { loadOrCreateIdentity } from "./identity";
 import { channelBinding, sdpFingerprint, tokenStore } from "./pairing";
-import { type FileMessage, type InputEvent, encodeClipboardData, encodeMessage } from "./protocol";
+import {
+  CONTROLLER_LEFT,
+  type FileMessage,
+  type InputEvent,
+  encodeClipboardData,
+  encodeMessage,
+  encodeSessionEnded,
+} from "./protocol";
 import { type AuthContext, ProtocolSession } from "./session";
 import { SignalingClient } from "./signaling";
 
@@ -30,6 +43,13 @@ export interface RtcConfig {
 
 const DEFAULT_STUN = ["stun:stun.l.google.com:19302"];
 
+/** How long a "disconnected" peer connection may take to recover: a moment of
+ * packet loss or a Wi-Fi roam gets through, a lost host is replaced soon. */
+export const DISCONNECT_GRACE_MS = 4000;
+
+/** Time for our goodbye to leave before the connection closes under it. */
+const GOODBYE_MS = 250;
+
 export class WebRtcTransport implements Transport {
   private pc: RTCPeerConnection | null = null;
   private ctl: RTCDataChannel | null = null;
@@ -39,6 +59,8 @@ export class WebRtcTransport implements Transport {
   private session: ProtocolSession | null = null;
   private readonly reassembler = new FrameReassembler();
   private readonly bulkReassembler = new FrameReassembler();
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private graceTimer: ReturnType<typeof setTimeout> | null = null;
   lastRxAt = 0;
 
   constructor(private readonly events: ConnectionEvents) {}
@@ -78,7 +100,7 @@ export class WebRtcTransport implements Transport {
         onFileMessage: (m) => this.events.onFileMessage(m),
         onPairingRequired: () => this.events.onPairingRequired(),
         onPairingFailed: () => this.events.onPairingFailed(),
-        onProtocolError: (detail) => this.fail(detail, true),
+        onEnd: (detail, fatal) => this.fail(detail, fatal),
       },
       (bytes) => {
         // our encoders always allocate plain ArrayBuffers; the cast just
@@ -110,16 +132,33 @@ export class WebRtcTransport implements Transport {
     const ctl = pc.createDataChannel("tether-ctl", { ordered: true });
     ctl.binaryType = "arraybuffer";
     this.ctl = ctl;
-    ctl.onopen = () => session.start();
+    // Covers everything up to the open channel: a signal server that accepts
+    // and says nothing, a host that never answers, ICE that never settles.
+    let registered = false;
+    this.connectTimer = setTimeout(() => {
+      this.fail(
+        pc.remoteDescription
+          ? "couldn't find a network path to the host"
+          : registered
+            ? "the host didn't answer"
+            : "the signal server didn't answer",
+      );
+    }, CONNECT_TIMEOUT_MS);
+    ctl.onopen = () => {
+      this.clearTimers(); // the session's own handshake timer takes over
+      session.start();
+    };
     ctl.onmessage = (e) => {
       this.lastRxAt = Date.now();
       if (e.data instanceof ArrayBuffer) session.onMessage(e.data);
     };
-    ctl.onclose = () => this.fail("control channel closed");
+    ctl.onclose = () => {
+      if (this.pc === pc) this.fail("the host closed the connection");
+    };
 
     // Reliable + ordered: H.264 delta frames poison the stream if any
     // predecessor is lost, so loss-tolerance moved to the host (it drops raw
-    // frames before the encoder, and keyframes every 2s self-heal). Chunking
+    // frames before the encoder, and follows a gap with a keyframe). Chunking
     // remains for the 64KiB message-size cap.
     const media = pc.createDataChannel("tether-media", { ordered: true });
     media.binaryType = "arraybuffer";
@@ -141,8 +180,16 @@ export class WebRtcTransport implements Transport {
       if (wire) session.onMessage(wire);
     };
 
+    // The host trickles its candidates from the moment it starts answering, so
+    // the first can overtake our applying the answer. Adding one before that
+    // is an error and loses it, possibly the only path that works.
+    let answered = false;
+    const early: RTCIceCandidateInit[] = [];
+    const addCandidate = (c: RTCIceCandidateInit) => void pc.addIceCandidate(c).catch(() => {});
+
     const signaling = new SignalingClient({
       onRegistered: (iceServers) => {
+        registered = true;
         void (async () => {
           try {
             // Apply the server-supplied ICE servers (STUN + ephemeral TURN)
@@ -167,21 +214,34 @@ export class WebRtcTransport implements Transport {
       onAnswer: (_from, sdp) => {
         void pc
           .setRemoteDescription({ type: "answer", sdp })
-          .catch((e) => this.fail(`bad answer: ${e}`));
+          .then(() => {
+            answered = true;
+            for (const c of early.splice(0)) addCandidate(c);
+          })
+          .catch((e) => {
+            if (this.pc === pc) this.fail(`bad answer: ${e}`);
+          });
       },
       onIce: (_from, candidate) => {
+        let init: RTCIceCandidateInit;
         try {
-          void pc.addIceCandidate(JSON.parse(candidate)).catch(() => {});
+          init = JSON.parse(candidate) as RTCIceCandidateInit;
         } catch {
-          // unparseable candidate: drop
+          return; // unparseable candidate: drop
         }
+        if (answered) addCandidate(init);
+        else early.push(init);
       },
       onPeers: () => {},
-      onError: (code, message) => this.fail(`${message || code}`, FATAL_SIGNAL_CODES.has(code)),
+      // Signaling is only needed for setup; once the ctl channel is open its
+      // troubles are harmless. Except `replaced`: another tab of this browser
+      // took our device id, and is about to take the session too.
+      onError: (code, message) => {
+        if (this.ctl?.readyState === "open" && code !== "replaced") return;
+        this.fail(signalErrorText(code, message), FATAL_SIGNAL_CODES.has(code));
+      },
       onClosed: () => {
-        // Signaling is only needed for setup; once the ctl channel is open a
-        // signaling drop is harmless. Before that, it's fatal.
-        if (this.ctl?.readyState !== "open") this.fail("signaling closed");
+        if (this.ctl?.readyState !== "open") this.fail("can't reach the signal server");
       },
     });
     this.signaling = signaling;
@@ -196,8 +256,11 @@ export class WebRtcTransport implements Transport {
       }
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        this.fail(`peer connection ${pc.connectionState}`);
+      this.clearGrace();
+      if (pc.connectionState === "failed") {
+        this.fail(session.connected ? "connection lost" : "couldn't find a network path to the host");
+      } else if (pc.connectionState === "disconnected") {
+        this.graceTimer = setTimeout(() => this.fail("connection lost"), DISCONNECT_GRACE_MS);
       }
     };
 
@@ -275,16 +338,43 @@ export class WebRtcTransport implements Transport {
     void this.session?.submitPairingCode(code);
   }
 
+  async linkStats(): Promise<LinkStats | null> {
+    const pc = this.pc;
+    if (!pc) return null;
+    return linkStatsFrom(await pc.getStats());
+  }
+
+  private clearGrace(): void {
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = null;
+  }
+
+  private clearTimers(): void {
+    this.clearGrace();
+    if (this.connectTimer) clearTimeout(this.connectTimer);
+    this.connectTimer = null;
+  }
+
   close(): void {
+    this.clearTimers();
     this.signaling?.close();
     this.signaling = null;
+    this.session?.close();
     this.session = null;
+    const ctl = this.ctl;
     this.ctl = null;
     this.bulk = null;
     const pc = this.pc;
     this.pc = null;
-    if (pc) {
-      pc.onconnectionstatechange = null;
+    if (!pc) return;
+    pc.onconnectionstatechange = null;
+    // A closed peer connection just goes silent, and the host would go on
+    // capturing, its slot taken, until ICE gives up on us half a minute later.
+    if (ctl?.readyState === "open") {
+      ctl.onmessage = null;
+      ctl.send(encodeSessionEnded({ reason: CONTROLLER_LEFT }) as Uint8Array<ArrayBuffer>);
+      setTimeout(() => pc.close(), GOODBYE_MS);
+    } else {
       pc.close();
     }
   }
@@ -310,4 +400,51 @@ const FATAL_SIGNAL_CODES = new Set([
   "identity_mismatch",
   "bad_identity",
   "identity_failed",
+  "replaced",
 ]);
+
+/** The signal server's refusals in the user's terms. */
+export function signalErrorText(code: string, message: string): string {
+  switch (code) {
+    case "bad_auth":
+      return "the signal server refused the secret — check it in Settings";
+    case "unknown_target":
+      return "it's offline, or not connected to the signal server";
+    case "replaced":
+      return "Tether is connected from another tab of this browser";
+    default:
+      return message || code;
+  }
+}
+
+/** The path in use, from an RTCStatsReport: the transport's selected
+ * candidate pair, or (Firefox, which has no transport entry) the pair marked
+ * selected. */
+export function linkStatsFrom(report: { forEach(fn: (s: unknown) => void): void }): LinkStats | null {
+  type Stat = {
+    id: string;
+    type: string;
+    selectedCandidatePairId?: string;
+    selected?: boolean;
+    localCandidateId?: string;
+    remoteCandidateId?: string;
+    currentRoundTripTime?: number;
+    candidateType?: string;
+  };
+  const byId = new Map<string, Stat>();
+  let pair: Stat | undefined;
+  let pairId: string | undefined;
+  report.forEach((raw) => {
+    const s = raw as Stat;
+    byId.set(s.id, s);
+    if (s.type === "transport") pairId = s.selectedCandidatePairId ?? pairId;
+    if (s.type === "candidate-pair" && s.selected) pair = s;
+  });
+  if (pairId) pair = byId.get(pairId) ?? pair;
+  if (!pair) return null;
+  const relay = (id?: string) => id !== undefined && byId.get(id)?.candidateType === "relay";
+  return {
+    relayed: relay(pair.localCandidateId) || relay(pair.remoteCandidateId),
+    rttMs: pair.currentRoundTripTime === undefined ? null : Math.round(pair.currentRoundTripTime * 1000),
+  };
+}

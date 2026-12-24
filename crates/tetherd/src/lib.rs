@@ -16,6 +16,7 @@ pub mod macos_perms;
 pub mod pipeline;
 pub mod server;
 pub mod session;
+pub mod viewers;
 pub mod webrtc;
 #[cfg(windows)]
 pub mod win;

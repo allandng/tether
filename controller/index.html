@@ -101,6 +101,13 @@
       .muted {
         color: var(--muted);
       }
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
       .small {
         font-size: 13px;
       }
@@ -313,6 +320,18 @@
         padding: 6px 0;
         border-bottom: 1px solid var(--line);
       }
+      dialog label input,
+      dialog label button {
+        color: var(--text);
+      }
+      .with-button {
+        display: flex;
+        gap: 8px;
+      }
+      .with-button input {
+        flex: 1;
+      }
+      .with-button button,
       #saved button,
       dialog .row button:not(.primary) {
         background: var(--raised);
@@ -389,10 +408,6 @@
         background: var(--accent);
         border-color: var(--accent);
       }
-      #pair {
-        display: inline-flex;
-        gap: 8px;
-      }
       #stats {
         margin-left: auto;
         order: 1; /* last in the bar, though it shares #ident with the title */
@@ -444,12 +459,6 @@
         }
         #stats:empty {
           display: none;
-        }
-        /* not connected: the line carries pairing prompts and errors — wrap it
-           rather than cut it off (the bar never hides then) */
-        #dot:not(.connected) + #ident #stats {
-          white-space: normal;
-          overflow-wrap: anywhere;
         }
         #more-btn {
           display: inline-block;
@@ -522,12 +531,6 @@
         #more select {
           width: 100%;
           margin-bottom: 4px;
-        }
-        #pair {
-          flex: 1 1 100%;
-        }
-        #pair input {
-          flex: 1;
         }
       }
 
@@ -611,6 +614,97 @@
         padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
         position: relative; /* anchors the zoom chip */
         overflow: hidden; /* a zoomed canvas must not paint over the bar */
+      }
+      /* ---- status card: connecting, pairing, retrying (statuscard.ts) ---- */
+      #card {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        box-sizing: border-box;
+        width: min(400px, calc(100% - 32px));
+        max-height: calc(100% - 16px);
+        overflow-y: auto;
+        padding: 24px;
+        display: grid;
+        justify-items: center;
+        gap: 12px;
+        text-align: center;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        box-shadow: 0 12px 40px rgb(0 0 0 / 50%);
+      }
+      #card h2 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      #card p {
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.5;
+        color: var(--muted);
+        overflow-wrap: anywhere;
+      }
+      #card p:empty {
+        display: none;
+      }
+      #card.problem p {
+        color: #f0a39e;
+      }
+      /* the last picture stays visible behind it while reconnecting, dimmed */
+      #card:not([hidden]) ~ #zoom-reset {
+        display: none;
+      }
+      #stage:has(> #card:not([hidden])) #view {
+        opacity: 0.35;
+      }
+      .spinner {
+        width: 22px;
+        height: 22px;
+        border: 3px solid var(--line);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.9s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .spinner {
+          animation-duration: 4s;
+        }
+      }
+      #pair {
+        display: flex;
+        gap: 8px;
+        width: 100%;
+      }
+      #pair input {
+        flex: 1;
+        font-size: 16px; /* below 16px iOS zooms the page on focus */
+        letter-spacing: 0.06em;
+      }
+      #card-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        margin-top: 4px;
+      }
+      #card-retry {
+        order: -1;
+        flex: 1 1 100%;
+      }
+      #card-actions button:not(.primary) {
+        background: var(--raised);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 8px 14px;
       }
       #zoom-reset {
         position: absolute;

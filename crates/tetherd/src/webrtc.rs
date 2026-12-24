@@ -4,21 +4,28 @@
 //!
 //! Channel layout (mirrors controller/src/webrtc.ts):
 //!   "tether-ctl"   reliable + ordered    Hello, Resolution, InputEvent
-//!   "tether-media" unordered, no retx    FrameData, chunked (see below)
+//!   "tether-media" reliable + ordered    FrameData, chunked (see below)
+//!   "tether-bulk"  reliable + ordered    clipboard and files, chunked
 //!
-//! A new offer replaces any active peer session: with the shared-secret floor
-//! that means a reconnecting controller gets in immediately instead of
-//! waiting out ICE disconnect timers. (Within one secret this allows takeover
-//! — logged in deferred.md.)
+//! An offer replaces the same controller's earlier session, and the oldest
+//! one once `--max-controllers` is reached: a reconnecting controller gets in
+//! immediately instead of waiting out ICE disconnect timers. (Within one
+//! secret this allows takeover — logged in deferred.md.)
+//!
+//! Signaling only introduces peers. Established sessions outlive the
+//! connection to the signal server, which reconnects behind them.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use tether_protocol::{ClipboardData, Decoded, Displays, FrameData, Message, Resolution};
+use tether_protocol::{
+    ClipboardData, Decoded, Displays, FrameData, HOST_BUSY, Message, Resolution, SESSION_REPLACED,
+    SessionEnded,
+};
+use tether_signal::Keepalive;
 use tether_signal::protocol::{
     Caps, ClientMessage, ErrorCode, IceServer as ServerIceServer, ServerMessage,
 };
@@ -33,6 +40,7 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
+use crate::adaptive::{BitrateController, HIGH_WATER};
 use crate::audio::AudioFeed;
 use crate::files::{FileTransfers, is_file_message};
 use crate::input::InjectCommand;
@@ -150,6 +158,7 @@ pub struct RtcConfig {
     /// `device_id -> pubkey` on first use, so nobody else past the shared
     /// secret can claim this id and evict us.
     pub identity_seed: [u8; 32],
+    pub keepalive: Keepalive,
 }
 
 /// Prove possession of this host's identity key over the server's per-connection
@@ -165,11 +174,24 @@ fn sign_registration(seed: &[u8; 32], nonce: &str, device_id: &str) -> (String, 
 }
 
 /// Register as a host and serve WebRTC sessions until shutdown is signalled.
-/// Reconnects to the signal server with backoff.
+/// Reconnects to the signal server with backoff; peers already connected keep
+/// streaming meanwhile.
 pub async fn run_host(
     config: RtcConfig,
     state: ServerState,
     mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let mut peers = Peers::default();
+    let result = serve_offers(&config, &state, &mut peers, &mut shutdown).await;
+    peers.end_all().await;
+    result
+}
+
+async fn serve_offers(
+    config: &RtcConfig,
+    state: &ServerState,
+    peers: &mut Peers,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -177,7 +199,7 @@ pub async fn run_host(
             return Ok(());
         }
         let started = tokio::time::Instant::now();
-        match signal_session(&config, &state, &mut shutdown).await {
+        match signal_session(config, state, peers, shutdown).await {
             Ok(()) => info!("signal connection closed, reconnecting"),
             Err(e) => warn!(error = %e, "signal connection failed"),
         }
@@ -196,6 +218,42 @@ pub async fn run_host(
     }
 }
 
+/// How often to ping the signal server, and how long it may stay silent before
+/// the connection is given up for dead. A sleeping laptop, a changed network or
+/// a NAT dropping the mapping all leave a socket that looks open and never
+/// delivers another offer; nothing else would notice.
+pub const SIGNAL_KEEPALIVE: Keepalive = Keepalive {
+    ping: Duration::from_secs(20),
+    silence: Duration::from_secs(60),
+};
+const SIGNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Close a peer connection, but don't wait forever: webrtc-rs resets each data
+/// channel through the same bounded queue as unsent data, so with video queued
+/// for a peer that has gone, `close` blocks. For the same reason a `send` can,
+/// so whatever sends on a peer must also stop when its session is over.
+async fn close_peer(pc: &RTCPeerConnection) {
+    const LIMIT: Duration = Duration::from_secs(2);
+    if tokio::time::timeout(LIMIT, pc.close()).await.is_ok() {
+        return;
+    }
+    // `close` can't be retried; do the steps it didn't reach, or the
+    // connection's sockets and tasks would outlive it.
+    debug!("peer connection close is stuck; stopping its transports");
+    let sctp = pc.sctp();
+    let dtls = sctp.transport();
+    let _ = tokio::time::timeout(LIMIT, sctp.stop()).await;
+    let _ = tokio::time::timeout(LIMIT, dtls.stop()).await;
+    let _ = tokio::time::timeout(LIMIT, dtls.ice_transport().stop()).await;
+}
+
+/// [`close_peer`] for a task that holds a controller slot, which must not have
+/// to wait for it.
+fn hang_up(pc: &Arc<RTCPeerConnection>) {
+    let pc = Arc::clone(pc);
+    tokio::spawn(async move { close_peer(&pc).await });
+}
+
 struct ActivePeer {
     controller_id: String,
     pc: Arc<RTCPeerConnection>,
@@ -204,26 +262,130 @@ struct ActivePeer {
     /// alive), so without this its OwnedSemaphorePermit would leak and reject
     /// the very reconnect the replace exists to enable.
     shutdown_tx: watch::Sender<bool>,
+    /// The control channel, once the controller has opened it.
+    ctl: CtlSlot,
+}
+
+type CtlSlot = Arc<OnceLock<Arc<RTCDataChannel>>>;
+
+/// Tell the controller why the host is about to close its session, and give
+/// the message a moment to get out: closing right after a send discards it.
+/// Bounded, as the controller may be long gone.
+async fn say_goodbye(ctl: &RTCDataChannel, reason: u8) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let bye = Message::SessionEnded(SessionEnded { reason }).encode();
+        if ctl.send(&bye).await.is_ok() {
+            while ctl.buffered_amount().await > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await;
+}
+
+impl ActivePeer {
+    fn is_dead(&self) -> bool {
+        matches!(
+            self.pc.connection_state(),
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        )
+    }
+
+    async fn end(self) {
+        let _ = self.shutdown_tx.send(true); // free its permit promptly
+        close_peer(&self.pc).await;
+    }
+
+    /// Another controller takes this one's place. The slot is freed at once;
+    /// the goodbye happens in the background, so the newcomer doesn't wait.
+    fn replace(self) {
+        let _ = self.shutdown_tx.send(true);
+        tokio::spawn(async move {
+            if let Some(ctl) = self.ctl.get() {
+                say_goodbye(ctl, SESSION_REPLACED).await;
+            }
+            close_peer(&self.pc).await;
+        });
+    }
+}
+
+/// The live peer sessions, oldest first. Owned by [`run_host`] rather than by
+/// one signaling connection: once a peer is up its media flows directly, so
+/// the signal server restarting must not end it.
+#[derive(Default)]
+struct Peers(Vec<ActivePeer>);
+
+impl Peers {
+    /// End whichever sessions must go for `from` to connect.
+    fn make_room(&mut self, from: &str, max: usize, slot_free: bool) {
+        self.0.retain(|p| !p.is_dead());
+        let ids: Vec<&str> = self.0.iter().map(|p| p.controller_id.as_str()).collect();
+        if let Some(i) = session_to_replace(&ids, from, max, slot_free) {
+            let old = self.0.remove(i);
+            info!(old = %old.controller_id, "replacing peer session");
+            old.replace();
+        }
+    }
+
+    fn get(&self, controller_id: &str) -> Option<&ActivePeer> {
+        self.0.iter().find(|p| p.controller_id == controller_id)
+    }
+
+    async fn end_all(&mut self) {
+        for peer in self.0.drain(..) {
+            peer.end().await;
+        }
+    }
+}
+
+/// Which of the live sessions (`ids`, oldest first) an offer from `from` ends.
+/// A controller always replaces its own earlier session: a reload or reconnect
+/// must not wait out ICE timers. Others are left alone until the host is full;
+/// then the oldest makes way, which at `--max-controllers 1` means the
+/// newcomer takes over.
+fn session_to_replace(ids: &[&str], from: &str, max: usize, slot_free: bool) -> Option<usize> {
+    if let Some(own) = ids.iter().position(|id| *id == from) {
+        return Some(own);
+    }
+    // LAN sessions hold slots too, so the host can be full below `max` peers.
+    let full = ids.len() >= max || !slot_free;
+    (full && !ids.is_empty()).then_some(0)
 }
 
 async fn signal_session(
     config: &RtcConfig,
     state: &ServerState,
+    peers: &mut Peers,
     shutdown: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let (ws, _) = tokio_tungstenite::connect_async(&config.signal_url)
-        .await
-        .context("connecting to signal server")?;
+    let (ws, _) = tokio::time::timeout(
+        SIGNAL_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(&config.signal_url),
+    )
+    .await
+    .context("connecting to signal server timed out")?
+    .context("connecting to signal server")?;
     let (mut ws_sink, mut ws_stream) = ws.split();
 
-    // Writer task: peer-connection callbacks queue messages here.
+    // Writer task: peer-connection callbacks queue messages here. It also
+    // pings, so there is always something for the server to answer.
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<ClientMessage>();
+    let keepalive = config.keepalive;
     let writer = tokio::spawn(async move {
-        while let Some(msg) = signal_rx.recv().await {
-            let Ok(json) = serde_json::to_string(&msg) else {
-                continue;
+        let mut ping = tokio::time::interval(keepalive.ping);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let frame = tokio::select! {
+                msg = signal_rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    let Ok(json) = serde_json::to_string(&msg) else {
+                        continue;
+                    };
+                    WsMessage::Text(json.into())
+                }
+                _ = ping.tick() => WsMessage::Ping(Bytes::new()),
             };
-            if ws_sink.send(WsMessage::Text(json.into())).await.is_err() {
+            if ws_sink.send(frame).await.is_err() {
                 break;
             }
         }
@@ -232,15 +394,16 @@ async fn signal_session(
     // Registration waits for the server's Challenge — we can't sign a nonce we
     // haven't been given yet. See ServerMessage::Challenge below.
 
-    let active: Arc<Mutex<Option<ActivePeer>>> = Arc::new(Mutex::new(None));
     // ICE servers (STUN + ephemeral TURN) supplied by the signal server on
     // Registered; defaults to the local STUN config until then.
-    let ice_servers: Arc<Mutex<Vec<RTCIceServer>>> = Arc::new(Mutex::new(to_rtc_ice(&[], config)));
+    let mut ice_servers: Vec<RTCIceServer> = to_rtc_ice(&[], config);
 
     let result = async {
         loop {
             let msg = tokio::select! {
-                m = ws_stream.next() => m,
+                m = tokio::time::timeout(keepalive.silence, ws_stream.next()) => {
+                    m.map_err(|_| anyhow::anyhow!("signal server went silent"))?
+                }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         info!("shutdown signalled, closing webrtc session");
@@ -289,46 +452,41 @@ async fn signal_session(
                         ice = servers.len(),
                         "registered with signal server"
                     );
-                    *ice_servers.lock().await = to_rtc_ice(&servers, config);
+                    ice_servers = to_rtc_ice(&servers, config);
                 }
                 ServerMessage::Offer { from, sdp } => {
                     info!(%from, "received offer, starting peer session");
-                    let ice = ice_servers.lock().await.clone();
-                    let mut slot = active.lock().await;
-                    if let Some(old) = slot.take() {
-                        info!(old = %old.controller_id, "replacing active peer session");
-                        let _ = old.pc.close().await;
-                        let _ = old.shutdown_tx.send(true); // free its permit promptly
-                    }
+                    let slot_free = state.controller_slots.available_permits() > 0;
+                    peers.make_room(&from, state.max_controllers, slot_free);
                     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                    match answer_offer(state, &signal_tx, from.clone(), sdp, ice, shutdown_rx).await
-                    {
-                        Ok(pc) => {
-                            *slot = Some(ActivePeer {
-                                controller_id: from,
-                                pc,
-                                shutdown_tx,
-                            })
-                        }
+                    let ctl = CtlSlot::default();
+                    let ice = ice_servers.clone();
+                    let session = PeerSession {
+                        from: from.clone(),
+                        shutdown: shutdown_rx,
+                        ctl: Arc::clone(&ctl),
+                    };
+                    match answer_offer(state, &signal_tx, session, sdp, ice).await {
+                        Ok(pc) => peers.0.push(ActivePeer {
+                            controller_id: from,
+                            pc,
+                            shutdown_tx,
+                            ctl,
+                        }),
                         Err(e) => warn!(error = %e, "failed to answer offer"),
                     }
                 }
-                ServerMessage::Ice { from, candidate } => {
-                    let slot = active.lock().await;
-                    match slot.as_ref() {
-                        Some(peer) if peer.controller_id == from => {
-                            match serde_json::from_str::<RTCIceCandidateInit>(&candidate) {
-                                Ok(init) => {
-                                    if let Err(e) = peer.pc.add_ice_candidate(init).await {
-                                        debug!(error = %e, "add_ice_candidate failed");
-                                    }
-                                }
-                                Err(e) => debug!(error = %e, "bad ice candidate json"),
+                ServerMessage::Ice { from, candidate } => match peers.get(&from) {
+                    Some(peer) => match serde_json::from_str::<RTCIceCandidateInit>(&candidate) {
+                        Ok(init) => {
+                            if let Err(e) = peer.pc.add_ice_candidate(init).await {
+                                debug!(error = %e, "add_ice_candidate failed");
                             }
                         }
-                        _ => debug!(%from, "ice for unknown peer, dropping"),
-                    }
-                }
+                        Err(e) => debug!(error = %e, "bad ice candidate json"),
+                    },
+                    None => debug!(%from, "ice for unknown peer, dropping"),
+                },
                 ServerMessage::Error { code, message } => {
                     if code == ErrorCode::Replaced {
                         anyhow::bail!("another tetherd registered this device id: {message}");
@@ -358,10 +516,6 @@ async fn signal_session(
     }
     .await;
 
-    if let Some(peer) = active.lock().await.take() {
-        let _ = peer.pc.close().await;
-        let _ = peer.shutdown_tx.send(true);
-    }
     writer.abort();
     result
 }
@@ -385,14 +539,25 @@ fn to_rtc_ice(servers: &[ServerIceServer], config: &RtcConfig) -> Vec<RTCIceServ
         .collect()
 }
 
+/// The session side of an [`ActivePeer`].
+struct PeerSession {
+    from: String,
+    shutdown: watch::Receiver<bool>,
+    ctl: CtlSlot,
+}
+
 async fn answer_offer(
     state: &ServerState,
     signal_tx: &mpsc::UnboundedSender<ClientMessage>,
-    from: String,
+    session: PeerSession,
     offer_sdp: String,
     ice_servers: Vec<RTCIceServer>,
-    shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<Arc<RTCPeerConnection>> {
+    let PeerSession {
+        from,
+        shutdown,
+        ctl,
+    } = session;
     // Opus is registered even without --audio so that an offer carrying an
     // audio m-line (any current controller) negotiates cleanly either way.
     let mut media = MediaEngine::default();
@@ -463,7 +628,7 @@ async fn answer_offer(
         // the controller's signal device id, for the file-transfer audit log
         let peer_label = from.clone();
         let mut authed_tx = Some(authed_tx);
-        let mut ctl_shutdown = Some(shutdown_rx);
+        let mut ctl_shutdown = Some(shutdown);
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let state = state.clone();
             let pc_for_dc = Arc::clone(&pc_for_dc);
@@ -472,6 +637,9 @@ async fn answer_offer(
             let ctl_shutdown = ctl_shutdown.take();
             let authed_rx = authed_rx.clone();
             let gone = gone_rx.clone();
+            if dc.label() == "tether-ctl" {
+                let _ = ctl.set(Arc::clone(&dc));
+            }
             Box::pin(async move {
                 debug!(label = %dc.label(), "data channel announced");
                 match dc.label() {
@@ -693,13 +861,13 @@ fn wire_ctl_channel(
             }) => h,
             other => {
                 warn!(?other, "expected Hello on ctl channel");
-                let _ = pc.close().await;
+                hang_up(&pc);
                 return;
             }
         };
         if let Err(reason) = validate_controller_hello(&hello) {
             warn!(%reason, "rejecting controller");
-            let _ = pc.close().await;
+            hang_up(&pc);
             return;
         }
         if dc.send(&state.hello().encode()).await.is_err() {
@@ -715,7 +883,8 @@ fn wire_ctl_channel(
             Ok(p) => p,
             Err(_) => {
                 warn!("rejecting webrtc controller: controller slots full");
-                let _ = pc.close().await;
+                say_goodbye(&dc, HOST_BUSY).await;
+                hang_up(&pc);
                 return;
             }
         };
@@ -724,108 +893,118 @@ fn wire_ctl_channel(
         // malicious signal relay can't MITM the pairing. Bounded by a deadline
         // so an unauthenticating peer can't hold the controller slot forever.
         let binding = dtls_channel_binding(&pc).await;
-        let authed = match tokio::time::timeout(
-            AUTH_PHASE_TIMEOUT,
-            run_auth_gate(&dc, &mut in_rx, &state, &binding),
-        )
-        .await
-        {
-            Ok(ok) => ok,
-            Err(_) => {
+        let mut shutdown = shutdown;
+        let mut gone = Some(gone);
+        // A controller reloading its page at the pairing prompt is replaced or
+        // gone long before the deadline; its slot must be free for the retry.
+        let authed = tokio::select! {
+            ok = run_auth_gate(&dc, &mut in_rx, &state, &binding) => ok,
+            _ = tokio::time::sleep(AUTH_PHASE_TIMEOUT) => {
                 warn!("webrtc controller did not authenticate within the deadline");
                 false
             }
+            // replaced or torn down: whoever signalled closes the connection
+            _ = wait_shutdown(&mut shutdown) => return,
+            _ = wait_shutdown(&mut gone) => false,
         };
         if !authed {
             // Tear down the ENTIRE peer connection, not just ctl — otherwise the
             // already-open media/bulk channels would keep their pumps alive.
-            let _ = pc.close().await;
+            hang_up(&pc);
             return;
         }
         // authenticated + permitted — release the media/bulk pumps
         if let Some(tx) = &authed_tx {
             let _ = tx.send(true);
         }
-        let mut shutdown = shutdown;
 
-        let mut resolution = state.resolution.clone();
-        let current: Resolution = *resolution.borrow_and_update();
-        if dc
-            .send(&Message::Resolution(current).encode())
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut displays = state.displays.clone();
-        let current_displays = displays.borrow_and_update().clone();
-        if !current_displays.is_empty() {
-            let msg = Message::Displays(Displays {
-                displays: current_displays,
-            });
-            if dc.send(&msg.encode()).await.is_err() {
+        // The session proper, apart from what ends it: a reply can block on a
+        // peer that has stopped reading, and must not hide the teardown.
+        let session = async {
+            let mut resolution = state.resolution.clone();
+            let current: Resolution = *resolution.borrow_and_update();
+            if dc
+                .send(&Message::Resolution(current).encode())
+                .await
+                .is_err()
+            {
                 return;
             }
-        }
-        if dc.send(&state.host_info().encode()).await.is_err() {
-            return;
-        }
-        info!("webrtc controller connected");
+            let mut displays = state.displays.clone();
+            let current_displays = displays.borrow_and_update().clone();
+            if !current_displays.is_empty() {
+                let msg = Message::Displays(Displays {
+                    displays: current_displays,
+                });
+                if dc.send(&msg.encode()).await.is_err() {
+                    return;
+                }
+            }
+            if dc.send(&state.host_info().encode()).await.is_err() {
+                return;
+            }
+            info!("webrtc controller connected");
 
-        let mut gone = Some(gone);
-        loop {
-            tokio::select! {
-                // replaced/torn down → exit so the permit drops (closing the pc
-                // alone won't end this task; see ActivePeer::shutdown_tx)
-                _ = wait_shutdown(&mut shutdown) => {
-                    info!("webrtc controller session ended (replaced/teardown)");
-                    break;
-                }
-                // the controller vanished: free its slot and the pc's pumps
-                _ = wait_shutdown(&mut gone) => {
-                    info!("webrtc controller gone (peer connection failed or closed)");
-                    let _ = pc.close().await;
-                    break;
-                }
-                changed = resolution.changed() => {
-                    if changed.is_err() {
-                        break;
+            loop {
+                tokio::select! {
+                    changed = resolution.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let current: Resolution = *resolution.borrow_and_update();
+                        if dc.send(&Message::Resolution(current).encode()).await.is_err() {
+                            break;
+                        }
                     }
-                    let current: Resolution = *resolution.borrow_and_update();
-                    if dc.send(&Message::Resolution(current).encode()).await.is_err() {
-                        break;
+                    changed = displays.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let list = displays.borrow_and_update().clone();
+                        if dc.send(&Message::Displays(Displays { displays: list }).encode()).await.is_err() {
+                            break;
+                        }
                     }
-                }
-                changed = displays.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let list = displays.borrow_and_update().clone();
-                    if dc.send(&Message::Displays(Displays { displays: list }).encode()).await.is_err() {
-                        break;
-                    }
-                }
-                incoming = in_rx.recv() => {
-                    let Some(bytes) = incoming else { break };
-                    match Message::decode(&bytes) {
-                        Ok(Decoded::Message { message: Message::InputEvent(ev), .. }) => {
-                            let _ = state.input_tx.send(InjectCommand::Event(ev)).await;
+                    incoming = in_rx.recv() => {
+                        let Some(bytes) = incoming else { break };
+                        match Message::decode(&bytes) {
+                            Ok(Decoded::Message { message: Message::InputEvent(ev), .. }) => {
+                                let _ = state.input_tx.send(InjectCommand::Event(ev)).await;
+                            }
+                            Ok(Decoded::Message { message: Message::TextInput(t), .. }) => {
+                                let _ = state.input_tx.send(InjectCommand::Text(t.text)).await;
+                            }
+                            Ok(Decoded::Message { message: Message::ClipboardData(c), .. }) => {
+                                let _ = state.clipboard_in.send(c.text);
+                            }
+                            Ok(Decoded::Message { message: Message::SelectDisplay(s), .. }) => {
+                                let _ = state.select_display.send(s.id);
+                            }
+                            Ok(Decoded::Message { message: Message::SessionEnded(_), .. }) => {
+                                info!("webrtc controller left");
+                                hang_up(&pc);
+                                break;
+                            }
+                            Ok(Decoded::Unknown { msg_type, .. }) => {
+                                debug!(msg_type, "ignoring unknown message type");
+                            }
+                            other => warn!(?other, "unexpected ctl message"),
                         }
-                        Ok(Decoded::Message { message: Message::TextInput(t), .. }) => {
-                            let _ = state.input_tx.send(InjectCommand::Text(t.text)).await;
-                        }
-                        Ok(Decoded::Message { message: Message::ClipboardData(c), .. }) => {
-                            let _ = state.clipboard_in.send(c.text);
-                        }
-                        Ok(Decoded::Message { message: Message::SelectDisplay(s), .. }) => {
-                            let _ = state.select_display.send(s.id);
-                        }
-                        Ok(Decoded::Unknown { msg_type, .. }) => {
-                            debug!(msg_type, "ignoring unknown message type");
-                        }
-                        other => warn!(?other, "unexpected ctl message"),
                     }
                 }
+            }
+        };
+        tokio::select! {
+            _ = session => {}
+            // replaced/torn down → exit so the permit drops (closing the pc
+            // alone won't end this task; see ActivePeer::shutdown_tx)
+            _ = wait_shutdown(&mut shutdown) => {
+                info!("webrtc controller session ended (replaced/teardown)");
+            }
+            // the controller vanished: free its slot and the pc's pumps
+            _ = wait_shutdown(&mut gone) => {
+                info!("webrtc controller gone (peer connection failed or closed)");
+                hang_up(&pc);
             }
         }
         // release anything this controller held (mid-drag disconnect/replace)
@@ -944,17 +1123,22 @@ fn wire_bulk_channel(
                 }
                 Some(msg) = files_out.control.recv() => (msg, false),
                 Some(msg) = files_out.data.recv() => (msg, true),
+                _ = session_over(&mut authed) => return,
             };
-            if is_data {
-                while dc.buffered_amount().await > BULK_HIGH_WATER {
+            bulk_seq = bulk_seq.wrapping_add(1);
+            let wire = msg.encode();
+            let send = async {
+                while is_data && dc.buffered_amount().await > BULK_HIGH_WATER {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }
-            bulk_seq = bulk_seq.wrapping_add(1);
-            for chunk in chunk_frame(bulk_seq, &msg.encode()) {
-                if dc.send(&chunk).await.is_err() {
-                    return; // channel closed; session is ending
-                }
+                send_chunks(&dc, bulk_seq, &wire).await
+            };
+            let sent = tokio::select! {
+                sent = send => sent,
+                _ = session_over(&mut authed) => return,
+            };
+            if sent.is_err() {
+                return; // channel closed; session is ending
             }
         }
     });
@@ -989,9 +1173,23 @@ async fn await_authed(rx: &mut watch::Receiver<bool>) -> bool {
     }
 }
 
+/// Resolve when the ctl session has ended: it owns the sending half of the
+/// auth gate for as long as it runs.
+async fn session_over(authed: &mut watch::Receiver<bool>) {
+    while authed.changed().await.is_ok() {}
+}
+
+async fn send_chunks(dc: &RTCDataChannel, seq: u32, wire: &[u8]) -> Result<(), webrtc::Error> {
+    for chunk in chunk_frame(seq, wire) {
+        dc.send(&chunk).await?;
+    }
+    Ok(())
+}
+
 /// Media channel: pump encoded frames out as chunks, latest-wins under
-/// backpressure (skip frames while the SCTP buffer is deep). Streams nothing
-/// until the ctl channel has authenticated the peer.
+/// backpressure (skip frames while the SCTP buffer is deep), steering the
+/// encoder's bitrate by how that buffer drains. Streams nothing until the ctl
+/// channel has authenticated the peer.
 fn wire_media_channel(dc: Arc<RTCDataChannel>, state: ServerState, authed: watch::Receiver<bool>) {
     const MAX_BUFFERED: usize = 1_000_000;
     const BITRATE_FLOOR_KBPS: u32 = 600;
@@ -1005,46 +1203,45 @@ fn wire_media_channel(dc: Arc<RTCDataChannel>, state: ServerState, authed: watch
         }));
     }
 
-    // Adaptive-bitrate loop: sample the send buffer and steer the shared
-    // encoder bitrate via AIMD. Only meaningful for H.264 (JPEG ignores
-    // set_bitrate); harmless either way. No data leaves here, so it need not
-    // wait on auth, but it must stop the moment the channel leaves Open.
-    {
-        let dc = dc.clone();
-        let bitrate = state.bitrate.clone();
-        let mut controller =
-            crate::adaptive::BitrateController::new(state.bitrate_ceiling_kbps, BITRATE_FLOOR_KBPS);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(
-                crate::adaptive::SAMPLE_INTERVAL_MS,
-            ));
-            loop {
-                tick.tick().await;
-                use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-                if dc.ready_state() != RTCDataChannelState::Open {
-                    return; // Closing/Closed → stop promptly, don't leak the task
-                }
-                let buffered = dc.buffered_amount().await;
-                let target = controller.sample(buffered);
-                bitrate.store(target, Ordering::Relaxed);
-            }
-        });
-    }
-
     let mut authed = authed;
     tokio::spawn(async move {
         opened.notified().await;
         if !await_authed(&mut authed).await {
             return; // peer never authenticated; stream nothing
         }
+        let mut viewer = state.viewers.join(state.bitrate_ceiling_kbps);
+        let mut bitrate = BitrateController::new(state.bitrate_ceiling_kbps, BITRATE_FLOOR_KBPS);
+        let mut sample =
+            tokio::time::interval(Duration::from_millis(crate::adaptive::SAMPLE_INTERVAL_MS));
+        sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut frames = state.frames.clone();
         frames.mark_changed(); // a mid-stream joiner gets the current frame
-        while frames.changed().await.is_ok() {
+        loop {
+            tokio::select! {
+                changed = frames.changed() => if changed.is_err() {
+                    return;
+                },
+                _ = sample.tick() => {
+                    viewer.set_bitrate(bitrate.sample(dc.buffered_amount().await));
+                    continue;
+                }
+                _ = session_over(&mut authed) => return,
+            }
             let Some(frame) = frames.borrow_and_update().clone() else {
                 continue;
             };
-            if dc.buffered_amount().await > MAX_BUFFERED {
+            // Once a frame is dropped the stream needs a keyframe — the
+            // biggest frame there is — so first let the queue drain.
+            let limit = if viewer.is_behind(&frame) {
+                HIGH_WATER
+            } else {
+                MAX_BUFFERED
+            };
+            if dc.buffered_amount().await > limit {
                 debug!("media channel backed up, dropping frame");
+                continue;
+            }
+            if !viewer.admit(&frame) {
                 continue;
             }
             let wire = Message::FrameData(FrameData {
@@ -1054,10 +1251,12 @@ fn wire_media_channel(dc: Arc<RTCDataChannel>, state: ServerState, authed: watch
                 payload: frame.payload,
             })
             .encode();
-            for chunk in chunk_frame(frame.seq, &wire) {
-                if dc.send(&chunk).await.is_err() {
-                    return; // channel closed
-                }
+            let sent = tokio::select! {
+                sent = send_chunks(&dc, frame.seq, &wire) => sent,
+                _ = session_over(&mut authed) => return,
+            };
+            if sent.is_err() {
+                return; // channel closed
             }
         }
     });
@@ -1066,6 +1265,23 @@ fn wire_media_channel(dc: Arc<RTCDataChannel>, state: ServerState, authed: watch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offer_replaces_its_own_session_or_the_oldest_when_full() {
+        let two = ["a", "b"];
+        // the same controller again: only its own session, however full
+        assert_eq!(session_to_replace(&two, "b", 2, false), Some(1));
+        assert_eq!(session_to_replace(&two, "b", 9, true), Some(1));
+        // a newcomer fits alongside until the cap, then the oldest goes
+        assert_eq!(session_to_replace(&two, "c", 3, true), None);
+        assert_eq!(session_to_replace(&two, "c", 2, false), Some(0));
+        // the default cap of one is a takeover
+        assert_eq!(session_to_replace(&["a"], "c", 1, false), Some(0));
+        // LAN sessions can hold the remaining slots...
+        assert_eq!(session_to_replace(&["a"], "c", 2, false), Some(0));
+        // ...or all of them, and those are never ours to end
+        assert_eq!(session_to_replace(&[], "c", 1, false), None);
+    }
 
     #[test]
     fn chunk_header_matches_ts_format() {

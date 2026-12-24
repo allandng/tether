@@ -11,7 +11,8 @@
 // the single-origin deployment in deploy/ provides.
 
 import { HostClipboard, PasteFlow, PasteSheet, pasteModifiers, readLocalClipboard } from "./clipboard";
-import { type ConnectionEvents, TetherConnection, type Transport } from "./connection";
+import { type ConnectionEvents, type LinkStats, TetherConnection, type Transport } from "./connection";
+import { defaultDeviceName } from "./devicename";
 import { Directory, type DirectoryState } from "./directory";
 import { ExtraKeys, KeyToolbar, chord } from "./extrakeys";
 import { type DownloadWriter, FileTransfers, type Transfer, baseName, formatBytes } from "./files";
@@ -36,6 +37,7 @@ import { relayoutSession, setRelayoutHandler, watchLayout } from "./relayout";
 import { chooseSaveStrategy, fileFor, shareFile } from "./save";
 import { setupSessionBar } from "./sessionbar";
 import { type PeerInfo, signalUrl } from "./signaling";
+import { type Pairing, statusCard } from "./statuscard";
 import { Viewer } from "./viewer";
 import { trackVisualViewport } from "./viewport";
 import { ScreenWakeLock, syncOnUserActivation } from "./wakelock";
@@ -119,14 +121,24 @@ function setup(): void {
         </div>
         <div id="more-scrim"></div>
         <button id="more-btn" class="icon" title="More controls" aria-label="More controls" aria-controls="more" aria-expanded="false">⋯</button>
-        <span id="pair" hidden>
-          <input id="paircode" type="text" placeholder="pairing code" enterkeyhint="go" autocorrect="off" autocapitalize="characters" spellcheck="false" autocomplete="off" />
-          <button id="pairgo" class="primary">Pair</button>
-        </span>
       </div>
       <button id="bar-handle" hidden title="Show controls" aria-label="Show controls"></button>
       <div id="stage">
         <canvas id="view" tabindex="0"></canvas>
+        <div id="card" hidden>
+          <div id="card-spinner" class="spinner" aria-hidden="true"></div>
+          <h2 id="card-title" role="status"></h2>
+          <p id="card-detail"></p>
+          <form id="pair" hidden>
+            <input id="paircode" type="text" placeholder="Pairing code" aria-label="Pairing code" enterkeyhint="go" autocorrect="off" autocapitalize="characters" spellcheck="false" autocomplete="off" />
+            <button id="pairgo" class="primary" type="submit">Pair</button>
+          </form>
+          <div id="card-actions">
+            <button id="card-back" type="button">Back to machines</button>
+            <button id="card-settings" type="button" hidden>Settings</button>
+            <button id="card-retry" class="primary" type="button" hidden></button>
+          </div>
+        </div>
         <button id="zoom-reset" hidden title="Reset zoom" aria-label="Reset zoom">1×</button>
       </div>
       <div id="xkeys" hidden></div>
@@ -153,7 +165,10 @@ function setup(): void {
           <input id="set-signal" type="text" placeholder="tether.example.com" inputmode="url" autocorrect="off" autocapitalize="off" spellcheck="false" autocomplete="off" />
         </label>
         <label>Secret
-          <input id="set-secret" type="password" autocomplete="off" />
+          <span class="with-button">
+            <input id="set-secret" type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+            <button id="show-secret" type="button" aria-pressed="false" aria-controls="set-secret">Show</button>
+          </span>
         </label>
         <label>This device's name
           <input id="set-name" type="text" spellcheck="false" autocomplete="off" />
@@ -194,7 +209,9 @@ function setup(): void {
       return store.get("tether-secret") ?? "";
     },
     get name() {
-      return store.get("tether-name") ?? deviceId;
+      const name = store.get("tether-name");
+      // Saving Settings used to store the raw id as the name.
+      return name && name !== deviceId ? name : defaultDeviceName(navigator);
     },
   };
 
@@ -204,13 +221,33 @@ function setup(): void {
   let dirState: DirectoryState = "off";
   let dirDetail = "";
 
+  let shownRows = "";
+
+  const machineSub = (row: MachineRow, now: number) =>
+    row.state === "online"
+      ? "Online"
+      : row.state === "new"
+        ? "New — tap to pair"
+        : `Offline · ${lastSeenText(row.lastSeen, now)}`;
+
   const renderList = () => {
     const now = Date.now();
     const result = reconcile(saved, livePeers, now);
     saved = result.saved;
     machineStore.save(saved);
-    machinesEl.innerHTML = "";
-    for (const row of result.rows) machinesEl.appendChild(machineItem(row, now));
+    // Snapshots arrive whenever anyone comes or goes, mostly changing nothing
+    // here. Rebuild only for a visible change, and keep keyboard focus.
+    const shown = JSON.stringify(result.rows.map((r) => [r.deviceId, r.name, r.os, r.state, machineSub(r, now)]));
+    if (shown !== shownRows) {
+      shownRows = shown;
+      const focused = (document.activeElement as HTMLElement | null)?.dataset.machine;
+      machinesEl.replaceChildren(...result.rows.map((row) => machineItem(row, now)));
+      if (focused) {
+        Array.from(machinesEl.querySelectorAll<HTMLElement>("[data-machine]"))
+          .find((el) => el.dataset.machine === focused)
+          ?.focus();
+      }
+    }
 
     const configured = settings.secret !== "";
     dirStateEl.textContent = !configured
@@ -237,15 +274,10 @@ function setup(): void {
     const btn = document.createElement("button");
     btn.className = `machine ${row.state}`;
     btn.disabled = row.state === "offline";
-    const sub =
-      row.state === "online"
-        ? "Online"
-        : row.state === "new"
-          ? "New — tap to pair"
-          : `Offline · ${lastSeenText(row.lastSeen, now)}`;
+    btn.dataset.machine = row.deviceId;
     btn.innerHTML = `
       <span class="os os-${esc(row.os || "unknown")}">${esc(OS_LABEL[row.os] ?? "Host")}</span>
-      <span class="name">${esc(row.name)}<small>${esc(sub)}</small></span>
+      <span class="name">${esc(row.name)}<small>${esc(machineSub(row, now))}</small></span>
       <span class="status ${row.state}"></span>`;
     btn.addEventListener("click", () =>
       connectTo({ kind: "rtc", deviceId: row.deviceId, name: row.name }),
@@ -310,7 +342,15 @@ function setup(): void {
       savedEl.appendChild(li);
     }
   };
+  const showSecret = $<HTMLButtonElement>("#show-secret");
+  const revealSecret = (reveal: boolean) => {
+    setSecret.type = reveal ? "text" : "password";
+    showSecret.textContent = reveal ? "Hide" : "Show";
+    showSecret.setAttribute("aria-pressed", String(reveal));
+  };
+  showSecret.addEventListener("click", () => revealSecret(setSecret.type === "password"));
   const openSettings = () => {
+    revealSecret(false);
     setSignal.value = settings.signal;
     setSecret.value = settings.secret;
     setName.value = settings.name;
@@ -322,9 +362,11 @@ function setup(): void {
     if (settingsDlg.returnValue !== "save") return;
     store.set("tether-signal", setSignal.value.trim());
     store.set("tether-secret", setSecret.value);
-    store.set("tether-name", setName.value.trim() || deviceId);
+    store.set("tether-name", setName.value.trim());
     startDirectory();
     renderList();
+    // Opened from a session that couldn't connect: try with what changed.
+    if (!sessionView.hidden && status === "closed" && target) retryNow();
   });
 
   // ---- install hint (iOS browser tab; see pwa.ts) --------------------------
@@ -347,7 +389,17 @@ function setup(): void {
   const viewer = new Viewer(canvas);
   const RECONNECT_BASE_MS = 1000;
   const RECONNECT_MAX_MS = 30_000;
-  let status = "closed";
+  let status: "connecting" | "connected" | "closed" = "closed";
+  let closeReason = "";
+  let closedForGood = false;
+  let retryAt: number | null = null; // when the pending reconnect fires
+  let pairing: Pairing = "none";
+  // The last code was refused. Hosts before this version hang up on a wrong
+  // code without the reply getting through, so a close while one is being
+  // checked counts, and is remembered for the prompt after the reconnect.
+  let codeRefused = false;
+  let hasPicture = false; // a frame arrived on this connection
+  let link: LinkStats | null = null;
   let statusSince = Date.now(); // when `status` last changed (lifecycle.ts)
   let wantConnection = false; // user intent: reconnect on unexpected drops
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -379,6 +431,11 @@ function setup(): void {
       status = s;
       statusSince = Date.now();
       dot.className = s;
+      link = null;
+      if (s === "closed") {
+        closeReason = detail ?? "";
+        closedForGood = fatal ?? false;
+      }
       // A fatal close (wrong secret, bad target, protocol mismatch) won't fix
       // itself — stop the auto-reconnect loop and leave the reason on screen.
       if (s === "closed" && fatal) {
@@ -391,7 +448,7 @@ function setup(): void {
       if (s === "connected") reconnectDelay = RECONNECT_BASE_MS; // reset backoff
       if (s === "connected") void wakeLock.acquire();
       else void wakeLock.release(); // a host that's down mustn't keep the screen on
-      stats.textContent = detail ?? "";
+      stats.textContent = "";
       // touch-only affordances appear once connected on a touch device
       const showTouchUi = s === "connected" && isTouchDevice();
       kbdBtn.hidden = !showTouchUi;
@@ -413,8 +470,7 @@ function setup(): void {
       if (s === "connected") {
         // A pairing just succeeded: ask that its token (and our identity)
         // survive storage eviction. Best effort.
-        if (!pairRow.hidden) void requestPersistentStorage(navigator);
-        pairRow.hidden = true;
+        if (pairing !== "none") void requestPersistentStorage(navigator);
         refocus();
         if (target?.kind === "rtc") {
           saved = remember(
@@ -425,17 +481,21 @@ function setup(): void {
           machineStore.save(saved);
         }
       }
+      hasPicture = false;
+      if (s === "closed" && pairing === "checking") codeRefused = true;
+      pairing = "none";
       if (s === "closed" && wantConnection && !reconnectTimer) {
         // Exponential backoff with jitter so a persistently-down host isn't
         // hammered once a second (and the reason stays visible).
         const wait = Math.round(reconnectDelay * (0.7 + Math.random() * 0.6));
         reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
-        stats.textContent = `${detail ?? "disconnected"} — retrying in ${Math.round(wait / 1000)}s`;
+        retryAt = Date.now() + wait;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           if (wantConnection) startTransport();
         }, wait);
       }
+      renderCard();
       sessionBar.sync(); // auto-hide only while connected
     },
     onResolution(r) {
@@ -443,6 +503,10 @@ function setup(): void {
     },
     onFrame(f) {
       viewer.onFrame(f);
+      if (!hasPicture) {
+        hasPicture = true;
+        renderCard();
+      }
     },
     onClipboard(text) {
       // debug handle: lets tests and consoles inspect the last received
@@ -486,30 +550,70 @@ function setup(): void {
       playHostAudio();
     },
     onPairingRequired() {
-      showPairing("Enter the pairing code shown on the host");
+      if (codeRefused) pairInput.value = "";
+      askForCode(codeRefused ? "failed" : "needed"); // else keeps a half-typed code
     },
     onPairingFailed() {
-      showPairing("Wrong or expired code — try again");
+      codeRefused = true;
+      pairInput.value = "";
+      askForCode("failed");
     },
   };
 
-  const pairRow = $<HTMLSpanElement>("#pair");
+  // ---- status card: whenever there's no live picture (statuscard.ts) -------
+  const card = $<HTMLDivElement>("#card");
+  const cardRetry = $<HTMLButtonElement>("#card-retry");
+  const pairForm = $<HTMLFormElement>("#pair");
   const pairInput = $<HTMLInputElement>("#paircode");
-  const showPairing = (msg: string) => {
-    pairRow.hidden = false;
-    pairInput.value = "";
-    stats.textContent = msg;
+  /** Set only on change: this runs twice a second, and the title is announced. */
+  const setText = (el: HTMLElement, text: string) => {
+    if (el.textContent !== text) el.textContent = text;
+  };
+  const renderCard = () => {
+    const c = statusCard({
+      name: target?.kind === "rtc" ? target.name : (target?.hostPort ?? ""),
+      status,
+      detail: closeReason,
+      fatal: closedForGood,
+      retryInMs: retryAt === null ? null : retryAt - Date.now(),
+      pairing,
+      hasPicture,
+      waitingMs: Date.now() - statusSince,
+      macHost: HOST_OS_NAME[hostOs ?? 0] === "macos",
+    });
+    card.hidden = c === null;
+    if (!c) return;
+    setText($("#card-title"), c.title);
+    setText($("#card-detail"), c.detail);
+    card.classList.toggle("problem", c.problem);
+    $("#card-spinner").hidden = !c.busy;
+    pairForm.hidden = !c.pairForm;
+    cardRetry.hidden = c.retry === null;
+    setText(cardRetry, c.retry ?? "");
+    $("#card-settings").hidden = !(status === "closed" && target?.kind === "rtc");
+  };
+  const askForCode = (why: Pairing) => {
+    pairing = why;
+    renderCard();
     pairInput.focus();
   };
-  const submitPair = () => {
+  pairForm.addEventListener("submit", (e) => {
+    e.preventDefault();
     const code = pairInput.value.trim();
-    if (code) active?.submitPairingCode(code);
-    stats.textContent = "pairing…";
-  };
-  $("#pairgo").addEventListener("click", submitPair);
-  pairInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") submitPair();
+    if (!code) return;
+    codeRefused = false;
+    active?.submitPairingCode(code);
+    pairing = "checking";
+    renderCard();
   });
+  /** The user asked: go on trying, even after a close that stopped retries. */
+  const retryNow = () => {
+    wantConnection = true;
+    reconnectNow();
+  };
+  cardRetry.addEventListener("click", retryNow);
+  $("#card-settings").addEventListener("click", () => openSettings());
+  $("#card-back").addEventListener("click", () => leaveSession());
 
   const clipBtn = $<HTMLButtonElement>("#clip");
   const hostClipboard = new HostClipboard((visible) => {
@@ -541,6 +645,9 @@ function setup(): void {
     files?.abortAll();
     viewer.resetStream(); // the new connection's video starts at its own keyframe
     hostOs = null;
+    hasPicture = false;
+    closedForGood = false;
+    retryAt = null;
     cmdAsCtrl = false;
     toolbar.setHostOs(null);
     let transport: Transport;
@@ -572,6 +679,8 @@ function setup(): void {
 
   function connectTo(t: Target): void {
     target = t;
+    pairInput.value = "";
+    codeRefused = false;
     titleEl.textContent = t.kind === "rtc" ? t.name : t.hostPort;
     clearTransfers();
     filesPanel.hidden = true;
@@ -604,10 +713,11 @@ function setup(): void {
     sessionBar.sync();
   }
 
-  $("#back").addEventListener("click", () => {
+  function leaveSession(): void {
     disconnect();
     showView("list");
-  });
+  }
+  $("#back").addEventListener("click", leaveSession);
 
   $<HTMLFormElement>("#lan-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -925,7 +1035,14 @@ function setup(): void {
     if (document.fullscreenElement) {
       void document.exitFullscreen();
     } else {
-      void sessionView.requestFullscreen().catch(() => {});
+      // Chromium can then hand us the keys it otherwise keeps (Esc, Alt+Tab,
+      // Cmd/Ctrl+W, the Win key). It lets go when fullscreen ends, which
+      // holding Esc always does.
+      const { keyboard } = navigator as Navigator & { keyboard?: { lock?(): Promise<void> } };
+      sessionView.requestFullscreen().then(
+        () => keyboard?.lock?.().catch(() => {}),
+        () => {},
+      );
     }
     refocus();
   });
@@ -934,7 +1051,7 @@ function setup(): void {
   const sessionBar = setupSessionBar({
     view: sessionView,
     connected: () => status === "connected",
-    holds: [pairRow, filesPanel, settingsDlg],
+    holds: [filesPanel, settingsDlg],
     refocus,
     store,
   });
@@ -949,6 +1066,11 @@ function setup(): void {
     reconnectDelay = RECONNECT_BASE_MS;
     startTransport();
   };
+  // Closing or reloading the page: tell the host now rather than leave it
+  // capturing for nobody. (Not when merely suspended for the back button.)
+  window.addEventListener("pagehide", (e) => {
+    if (!e.persisted) active?.close();
+  });
   const resumeProbe = new ResumeProbe();
   watchLifecycle(document, window, {
     onHidden() {
@@ -987,14 +1109,31 @@ function setup(): void {
   });
 
   setInterval(() => {
-    if (status === "connected") {
-      // Frame age only means anything when host and controller clocks agree
-      // (e.g. same machine); show it when it looks sane, omit otherwise.
-      const ageMs = (Date.now() * 1000 - viewer.lastFrameTimestampMicros) / 1000;
-      const age = ageMs > 0 && ageMs < 10_000 ? ` · ~${Math.round(ageMs)}ms` : "";
-      stats.textContent = `${viewer.fps} fps · ${canvas.width}×${canvas.height}${age}`;
+    if (sessionView.hidden || document.visibilityState !== "visible") return;
+    if (!hasPicture) renderCard(); // its countdown and hint depend on time
+    if (status === "connected" && hasPicture) {
+      let path = "";
+      if (link) {
+        path = ` · ${link.relayed ? "relayed" : "direct"}${link.rttMs === null ? "" : ` · ${link.rttMs} ms`}`;
+      } else if (target?.kind === "lan") {
+        // Frame age only means anything when host and controller clocks agree
+        // (e.g. same machine); show it when it looks sane, omit otherwise.
+        const ageMs = (Date.now() * 1000 - viewer.lastFrameTimestampMicros) / 1000;
+        if (ageMs > 0 && ageMs < 10_000) path = ` · ~${Math.round(ageMs)}ms`;
+      }
+      setText(stats, `${viewer.fps} fps · ${canvas.width}×${canvas.height}${path}`);
     }
   }, 500);
+  setInterval(() => {
+    const transport = active;
+    if (status !== "connected" || document.visibilityState !== "visible" || !transport) return;
+    transport.linkStats().then(
+      (l) => {
+        if (active === transport && status === "connected") link = l;
+      },
+      () => {},
+    );
+  }, 2000);
   // keep "last seen" labels fresh while the list is showing
   setInterval(() => {
     if (!listView.hidden) renderList();

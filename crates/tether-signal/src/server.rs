@@ -13,6 +13,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 
+use crate::Keepalive;
 use crate::identity::{IdentityError, IdentityStore};
 use crate::protocol::{Caps, ClientMessage, ErrorCode, PeerInfo, ServerMessage};
 
@@ -28,6 +29,19 @@ const MAX_MSGS_PER_SEC: u32 = 200;
 /// Bounded outbound queue per connection — a stalled reader can't grow server
 /// memory without limit (messages are dropped once it's this far behind).
 const OUTBOUND_BOUND: usize = 256;
+/// Largest message a client may send. An SDP offer is a few KiB; the library's
+/// default (64 MiB) would be buffered before the secret is even checked.
+const MAX_MESSAGE: usize = 256 * 1024;
+/// Longest `device_id` accepted and `name` kept: both are rebroadcast to every
+/// device on each join and leave.
+const MAX_DEVICE_ID: usize = 256;
+const MAX_NAME_CHARS: usize = 128;
+/// Drops a device that vanished without closing its socket, so the directory
+/// doesn't keep listing a sleeping laptop as online.
+const KEEPALIVE: Keepalive = Keepalive {
+    ping: Duration::from_secs(30),
+    silence: Duration::from_secs(90),
+};
 
 pub struct AppState {
     secret: String,
@@ -38,6 +52,7 @@ pub struct AppState {
     identities: Mutex<IdentityStore>,
     conn_counter: AtomicU64,
     conns: AtomicUsize,
+    keepalive: Keepalive,
 }
 
 struct Device {
@@ -79,6 +94,15 @@ impl AppState {
         ice: crate::turn::IceConfig,
         identities: IdentityStore,
     ) -> Arc<Self> {
+        Self::with_keepalive(secret, ice, identities, KEEPALIVE)
+    }
+
+    pub fn with_keepalive(
+        secret: String,
+        ice: crate::turn::IceConfig,
+        identities: IdentityStore,
+        keepalive: Keepalive,
+    ) -> Arc<Self> {
         Arc::new(AppState {
             secret,
             ice,
@@ -86,6 +110,7 @@ impl AppState {
             identities: Mutex::new(identities),
             conn_counter: AtomicU64::new(1),
             conns: AtomicUsize::new(0),
+            keepalive,
         })
     }
 }
@@ -97,7 +122,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
@@ -114,8 +140,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     // Outbound pump: serialize queued messages; a Replaced error is terminal
     // (a newer connection took this device_id), so close after sending it.
+    let keepalive = state.keepalive;
     let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        let mut ping = tokio::time::interval(keepalive.ping);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.reset(); // the first message is the Challenge, not a ping
+        loop {
+            let msg = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                _ = ping.tick() => {
+                    if sink.send(WsMessage::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let is_kick = matches!(
                 &msg,
                 ServerMessage::Error {
@@ -153,18 +195,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     loop {
         // Bound how long an unregistered socket may sit idle. Registered
-        // devices legitimately wait (silently) for offers, so only pre-Register
-        // reads are deadlined.
-        let next = if registered_id.is_none() {
-            match tokio::time::timeout(REGISTER_TIMEOUT, stream.next()).await {
-                Ok(n) => n,
-                Err(_) => {
-                    debug!("closing socket that never registered");
-                    break;
+        // devices legitimately wait for offers, saying nothing but the pongs
+        // their WebSocket library sends for us — whose absence means the
+        // device is gone.
+        let patience = match registered_id {
+            None => REGISTER_TIMEOUT,
+            Some(_) => keepalive.silence,
+        };
+        let next = match tokio::time::timeout(patience, stream.next()).await {
+            Ok(n) => n,
+            Err(_) => {
+                match &registered_id {
+                    None => debug!("closing socket that never registered"),
+                    Some(id) => info!(device_id = %id, "device went silent; closing its socket"),
                 }
+                break;
             }
-        } else {
-            stream.next().await
         };
         let Some(Ok(msg)) = next else { break };
 
@@ -206,6 +252,20 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 sig,
                 os,
             } => {
+                // One identity per connection: a second would leave the first
+                // listed as online with nobody behind it.
+                if registered_id.is_some() || device_id.len() > MAX_DEVICE_ID {
+                    let _ = tx.try_send(ServerMessage::Error {
+                        code: ErrorCode::BadMessage,
+                        message: if registered_id.is_some() {
+                            "already registered on this connection".into()
+                        } else {
+                            format!("device id longer than {MAX_DEVICE_ID} bytes")
+                        },
+                    });
+                    continue;
+                }
+                let name: String = name.chars().take(MAX_NAME_CHARS).collect();
                 // Constant-time compare (consistent with the host's token /
                 // pairing-proof checks) to avoid leaking the secret by timing.
                 if !bool::from(auth.as_bytes().ct_eq(state.secret.as_bytes())) {

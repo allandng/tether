@@ -15,11 +15,21 @@
 //!   `auth` and `files` are used;
 //! * clipboard text from the controller is logged, not written anywhere;
 //! * uploads land in a throwaway temp dir; pairing state lives in a temp dir
-//!   and pairing is not enforced (`allow_unpaired`).
+//!   and pairing is not enforced (`allow_unpaired`) unless `--pair` is given.
 //!
 //! ```sh
 //! cargo run -p tetherd --example fake_host -- --port 7979 --log /tmp/fake_host.jsonl
 //! # then open http://localhost:5173/?host=127.0.0.1:7979
+//! ```
+//!
+//! With `--signal` and `--secret` it also registers with a signal server, so
+//! the machine list, WebRTC and (with `--pair`) the pairing prompt can be
+//! tried too:
+//!
+//! ```sh
+//! cargo run -p tether-signal -- --secret dev
+//! cargo run -p tetherd --example fake_host -- --signal ws://127.0.0.1:7879/ws --secret dev --pair
+//! # in the controller's Settings: signal server 127.0.0.1:7879, secret dev
 //! ```
 
 use std::io::Write;
@@ -52,6 +62,22 @@ struct Args {
     /// Append received input / clipboard as JSON lines to this file.
     #[arg(long)]
     log: Option<PathBuf>,
+    /// Also serve WebRTC through this signal server (full ws:// URL).
+    #[arg(long, requires = "secret")]
+    signal: Option<String>,
+    /// The signal server's shared secret.
+    #[arg(long)]
+    secret: Option<String>,
+    /// Keep pairings and the signal identity here across restarts (default: a
+    /// throwaway directory, i.e. a new identity each run, which a running
+    /// signal server refuses until it is restarted too).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Require pairing, and print a one-time code.
+    #[arg(long)]
+    pair: bool,
+    #[arg(long, default_value_t = 1)]
+    max_controllers: usize,
     #[arg(long, default_value_t = 1280)]
     width: u32,
     #[arg(long, default_value_t = 800)]
@@ -326,7 +352,13 @@ async fn main() -> anyhow::Result<()> {
     let (_clipboard_out_tx, clipboard_out_rx) = watch::channel(None);
 
     let scratch = std::env::temp_dir().join(format!("tether-fake-host-{}", std::process::id()));
-    let auth = tetherd::auth::PairingAuth::load_or_create(&scratch.join("auth"))?;
+    let state_dir = args.state_dir.unwrap_or_else(|| scratch.join("auth"));
+    let mut auth = tetherd::auth::PairingAuth::load_or_create(&state_dir)?;
+    let identity_seed = auth.signal_identity_seed();
+    if args.pair {
+        let code = auth.arm(tetherd::auth::now_unix());
+        log(json!({"kind": "pairing_code", "code": tetherd::auth::group_code(&code)}));
+    }
     let state = ServerState {
         resolution: pipeline.resolution,
         frames: pipeline.frames,
@@ -335,12 +367,13 @@ async fn main() -> anyhow::Result<()> {
         clipboard_in: clipboard_in_tx,
         auth: Arc::new(tokio::sync::Mutex::new(auth)),
         auth_policy: AuthPolicy {
-            require_pairing: false,
-            allow_unpaired: true,
+            require_pairing: args.pair,
+            allow_unpaired: !args.pair,
         },
-        bitrate: pipeline.bitrate,
+        viewers: pipeline.viewers,
         bitrate_ceiling_kbps: 4000,
-        controller_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        controller_slots: Arc::new(tokio::sync::Semaphore::new(args.max_controllers)),
+        max_controllers: args.max_controllers,
         displays: pipeline.displays,
         select_display: pipeline.select_display,
         host_name: "fake-host".into(),
@@ -351,6 +384,24 @@ async fn main() -> anyhow::Result<()> {
         audio: None,
     };
     std::fs::create_dir_all(scratch.join("uploads"))?;
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    if let (Some(signal_url), Some(secret)) = (args.signal, args.secret) {
+        let config = tetherd::webrtc::RtcConfig {
+            signal_url,
+            secret,
+            device_id: "fake-host".into(),
+            device_name: "fake-host".into(),
+            stun: vec![],
+            identity_seed,
+            keepalive: tetherd::webrtc::SIGNAL_KEEPALIVE,
+        };
+        tokio::spawn(tetherd::webrtc::run_host(
+            config,
+            state.clone(),
+            shutdown_rx,
+        ));
+    }
 
     let server = Server::bind(args.bind, args.port, args.allow.clone(), state).await?;
     log(json!({

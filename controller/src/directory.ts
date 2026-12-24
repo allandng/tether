@@ -36,8 +36,11 @@ export class Directory {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private delay = BASE_MS;
   private state: DirectoryState = "off";
-  private readonly wake = () => {
-    if (document.visibilityState === "visible" && this.config && this.state !== "online") {
+  private readonly wake = (e: Event) => {
+    if (document.visibilityState !== "visible" || !this.config) return;
+    // A socket opened on the previous network looks alive for minutes after
+    // it stopped working, so a network change replaces it too.
+    if (this.state !== "online" || e.type === "online") {
       this.delay = BASE_MS;
       this.connectNow();
     }
@@ -88,7 +91,11 @@ export class Directory {
       onAnswer: () => {},
       onIce: () => {},
       onError: (code, message) => {
-        if (FATAL.has(code)) {
+        // Another tab of this browser registered the same id. Taking it back
+        // at once would have the two evict each other in turns; the tab the
+        // user returns to does it instead (`wake`).
+        if (code === "replaced") message = "open in another tab";
+        if (code === "replaced" || FATAL.has(code)) {
           this.client?.close();
           this.client = null;
           this.clearTimer();

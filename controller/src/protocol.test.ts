@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   CAP_CAN_CONTROL,
+  CONTROLLER_LEFT,
   Codec,
+  HOST_BUSY,
   type Message,
   PROTOCOL_VERSION,
   Role,
+  SESSION_REPLACED,
   MAX_FILE_CHUNK_LEN,
   decodeMessage,
   encodeFileAccept,
@@ -13,6 +16,7 @@ import {
   encodeFileOffer,
   encodeFileRequest,
   encodeMessage,
+  encodeSessionEnded,
 } from "./protocol";
 
 function roundTrip(message: Message) {
@@ -167,6 +171,18 @@ describe("cross-implementation byte vectors (pin the wire format)", () => {
       ok: true,
       message: { type: "auth_result", ok: false },
     });
+  });
+
+  it("SessionEnded encodes and decodes, whatever the reason", () => {
+    expect(Array.from(encodeSessionEnded({ reason: SESSION_REPLACED }))).toEqual([2, 0, 0, 0, 0x13, 1]);
+    for (const reason of [SESSION_REPLACED, HOST_BUSY, 0xff]) {
+      expect(decodeMessage(new Uint8Array([2, 0, 0, 0, 0x13, reason]))).toEqual({
+        ok: true,
+        message: { type: "session_ended", reason },
+      });
+    }
+    expect([SESSION_REPLACED, HOST_BUSY, CONTROLLER_LEFT]).toEqual([1, 2, 3]); // pinned with Rust
+    expect(decodeMessage(new Uint8Array([1, 0, 0, 0, 0x13]))).toMatchObject({ ok: false });
   });
 
   it("rejects a Displays claiming more entries than MAX_DISPLAYS (matches Rust)", () => {

@@ -206,6 +206,11 @@ handshake (`u16`-length-prefixed fields). See `docs/phase5-gate-results.md` and
 `crates/tetherd/src/auth.rs` for the scheme; they ride the control path before
 any frames flow.
 
+A refused code (`PairResult` with `ok = 0`) does not end the session: the
+controller may send another `PairRequest` until the auth deadline. Codes are
+single-use, so that takes a newly armed one. Hosts that predate this close the
+connection instead.
+
 ### 0x0B — Displays (host → controller, Phase 5b)
 
 ```
@@ -300,6 +305,23 @@ point. Other status values are corrupt.
 Asks the host to send a file. The host answers with a `FileOffer` carrying
 the same id, or a `FileEnd` error (e.g. no such file).
 
+### 0x13 — SessionEnded (either direction)
+
+```
+0  u8  reason   1 = replaced: another controller took this session's place
+                2 = busy: every controller slot is taken
+                3 = left: the controller's user closed the session
+```
+
+Sent on `tether-ctl` right before the sender closes the session on purpose; 1
+and 2 come from the host, 3 from the controller. Silence means a network
+problem, and is worth reconnecting after. After "replaced" a controller must
+not reconnect by itself, or two devices would keep taking the host from each
+other. After "left" the host frees the slot at once; it can't otherwise tell a
+closed browser tab from a network drop until ICE gives up (~30 s). Unknown
+reasons are passed through, not errors. The message is optional: a peer that
+predates it skips it as an unknown type.
+
 ### File transfer flow
 
 The **controller allocates every `transfer_id`** — its uploads and the ids in
@@ -353,7 +375,8 @@ with everything else, one protocol message per binary frame.
 
 H.264 `FrameData` payloads are Annex B access units (4-byte start codes,
 SPS/PPS in-band on keyframes); each payload is one complete, independently
-parseable access unit, and keyframes recur every ~2 s.
+parseable access unit. Keyframes recur every ~2 s, and the host also makes one
+when a controller joins or falls behind.
 
 ### System audio (Phase 10)
 
@@ -364,10 +387,10 @@ frames), not a protocol message. The controller's offer always includes a
 does not), and starts sending only after the controller authenticates. LAN
 sessions never carry audio.
 
-## Test vectors (Phase 7/11 messages)
+## Test vectors (Phase 7/11 messages, SessionEnded)
 
-Complete encoded messages, pinned in `host_info_and_file_transfer_vectors`
-(`crates/tether-protocol`) and `controller/src/protocol.test.ts`:
+Complete encoded messages, pinned in `host_info_and_file_transfer_vectors` and
+`session_ended_vector` (`crates/tether-protocol`) and `controller/src/protocol.test.ts`:
 
 | Message | Bytes (hex) |
 |---|---|
@@ -377,6 +400,7 @@ Complete encoded messages, pinned in `host_info_and_file_transfer_vectors`
 | `FileChunk { transfer_id: 1, seq: 2, bytes: [AB] }` | `0A 00 00 00 10 01 00 00 00 02 00 00 00 AB` |
 | `FileEnd { transfer_id: 1, status: 2 (error) }` | `06 00 00 00 11 01 00 00 00 02` |
 | `FileRequest { transfer_id: 1, path: "/a" }` | `07 00 00 00 12 01 00 00 00 2F 61` |
+| `SessionEnded { reason: 1 (replaced) }` | `02 00 00 00 13 01` |
 
 ## Signaling (JSON — not this protocol)
 

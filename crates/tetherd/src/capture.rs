@@ -183,6 +183,30 @@ pub struct EncodedFrame {
     pub payload: Bytes,
 }
 
+impl EncodedFrame {
+    /// Whether this frame decodes without any earlier one: every JPEG, and
+    /// H.264 keyframes (Annex B with an IDR slice).
+    pub fn is_independent(&self) -> bool {
+        match self.codec {
+            Codec::Jpeg => true,
+            Codec::H264 => starts_with_idr(&self.payload),
+        }
+    }
+}
+
+/// Whether an Annex B access unit's first slice is an IDR slice. Only the
+/// parameter sets in front of it are scanned, never the slice data.
+fn starts_with_idr(annex_b: &[u8]) -> bool {
+    const SLICE: u8 = 1;
+    const IDR: u8 = 5;
+    annex_b
+        .windows(4)
+        .filter(|w| w[..3] == [0, 0, 1])
+        .map(|w| w[3] & 0x1F)
+        .find(|t| (SLICE..=IDR).contains(t))
+        == Some(IDR)
+}
+
 /// Platform screen capture. Implementations are pull-based: `next_frame`
 /// blocks until the next frame is available.
 ///
@@ -234,6 +258,12 @@ pub trait ScreenCapturer: Send {
     /// the local user's request (macOS: "Stop Sharing" in the menu bar)
     /// resumes here. Default: nothing to do.
     fn viewer_joined(&mut self) {}
+
+    /// Nobody is watching any more: release what capturing holds (streams,
+    /// GPU resources, the last image). The next `next_frame` starts it again,
+    /// and must not hand out an image from before the pause. Default: just
+    /// not being asked for frames is idle enough.
+    fn pause(&mut self) {}
 }
 
 /// Frame encoder. JPEG (turbojpeg) or H.264 (VideoToolbox), selected at
@@ -244,6 +274,9 @@ pub trait FrameEncoder: Send {
     /// Update the target bitrate (kbps) at runtime. No-op for codecs without a
     /// rate control knob (JPEG); overridden by H.264.
     fn set_bitrate(&mut self, _kbps: u32) {}
+    /// Make the next frame a keyframe. No-op for codecs whose frames are all
+    /// independent (JPEG); overridden by H.264.
+    fn request_keyframe(&mut self) {}
 }
 
 impl FrameEncoder for Box<dyn FrameEncoder> {
@@ -255,6 +288,9 @@ impl FrameEncoder for Box<dyn FrameEncoder> {
     }
     fn set_bitrate(&mut self, kbps: u32) {
         (**self).set_bitrate(kbps)
+    }
+    fn request_keyframe(&mut self) {
+        (**self).request_keyframe()
     }
 }
 
@@ -296,6 +332,27 @@ mod tests {
             }
         }
         assert_eq!(logged, [1, 2, 4, 8, 16, 32]);
+    }
+
+    #[test]
+    fn only_idr_access_units_are_independent() {
+        let frame = |codec, payload: &[u8]| EncodedFrame {
+            codec,
+            seq: 1,
+            timestamp_micros: 0,
+            payload: Bytes::copy_from_slice(payload),
+        };
+        // SPS, PPS, SEI, then an IDR slice (3- and 4-byte start codes)
+        let key = [
+            0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x06, 9, 0, 0, 1, 0x65, 9,
+        ];
+        assert!(frame(Codec::H264, &key).is_independent());
+        // parameter sets in front of a P slice don't make it a keyframe...
+        let delta = [0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x41, 9, 0, 0, 1, 0x65];
+        assert!(!frame(Codec::H264, &delta).is_independent());
+        assert!(!frame(Codec::H264, &[]).is_independent());
+        // ...and JPEG always stands alone
+        assert!(frame(Codec::Jpeg, &[0xFF, 0xD8]).is_independent());
     }
 
     #[test]

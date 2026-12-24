@@ -126,11 +126,12 @@ async fn main() -> anyhow::Result<()> {
             require_pairing: args.require_pairing,
             allow_unpaired: args.allow_unpaired,
         },
-        bitrate: pipeline.bitrate,
+        viewers: pipeline.viewers,
         bitrate_ceiling_kbps: args.bitrate_kbps,
         controller_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
             args.max_controllers.max(1) as usize,
         )),
+        max_controllers: args.max_controllers.max(1) as usize,
         displays: pipeline.displays,
         select_display: pipeline.select_display,
         host_name: host_name.clone().into(),
@@ -185,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
                 device_name: device_id.clone(),
                 device_id,
                 stun: args.stun.clone(),
+                keepalive: tetherd::webrtc::SIGNAL_KEEPALIVE,
                 identity_seed,
             };
             Some(tokio::spawn(tetherd::webrtc::run_host(

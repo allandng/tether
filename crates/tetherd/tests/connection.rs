@@ -93,9 +93,10 @@ async fn start_host_slots(policy: AuthPolicy, slots: usize) -> TestHost {
             clipboard_in: clipboard_in_tx,
             auth: auth.clone(),
             auth_policy: policy,
-            bitrate: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            viewers: tetherd::viewers::Viewers::new(),
             bitrate_ceiling_kbps: 4000,
             controller_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
+            max_controllers: slots,
             displays: displays_rx,
             select_display: select_display_tx,
             host_name: "test-host".into(),
@@ -409,7 +410,19 @@ async fn wrong_pairing_code_is_single_use() {
         allow_unpaired: false,
     })
     .await;
-    host.auth.lock().await.arm(tetherd::auth::now_unix());
+    let code = host.auth.lock().await.arm(tetherd::auth::now_unix());
+    let binding = tetherd::session::ws_channel_binding();
+    let request = |proof: Vec<u8>| {
+        Message::PairRequest(PairRequest {
+            device_id: "x".into(),
+            name: "x".into(),
+            proof,
+        })
+    };
+    let refused = Some(Message::PairResult(PairResult {
+        ok: false,
+        token: String::new(),
+    }));
 
     let mut ws = connect(host.addr).await;
     ws.send(controller_hello()).await.unwrap();
@@ -417,25 +430,22 @@ async fn wrong_pairing_code_is_single_use() {
         next_message(&mut ws).await,
         Some(Message::Hello(_))
     ));
-    // a bad proof
-    send_msg(
-        &mut ws,
-        &Message::PairRequest(PairRequest {
-            device_id: "x".into(),
-            name: "x".into(),
-            proof: vec![0u8; 32],
-        }),
-    )
-    .await;
-    assert_eq!(
+    send_msg(&mut ws, &request(vec![0u8; 32])).await;
+    assert_eq!(next_message(&mut ws).await, refused);
+
+    // One guess per code: now even the right one is refused.
+    let proof = tetherd::auth::pairing_proof(&code, &binding);
+    send_msg(&mut ws, &request(proof)).await;
+    assert_eq!(next_message(&mut ws).await, refused);
+
+    // The session is still there for a new code.
+    let code = host.auth.lock().await.arm(tetherd::auth::now_unix());
+    let proof = tetherd::auth::pairing_proof(&code, &binding);
+    send_msg(&mut ws, &request(proof)).await;
+    assert!(matches!(
         next_message(&mut ws).await,
-        Some(Message::PairResult(PairResult {
-            ok: false,
-            token: String::new()
-        })),
-    );
-    // host closes the session after a failed pairing
-    assert_eq!(next_message(&mut ws).await, None);
+        Some(Message::PairResult(PairResult { ok: true, .. }))
+    ));
 }
 
 #[tokio::test]

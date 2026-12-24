@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tether_protocol::{Codec, DisplayInfo, Resolution};
@@ -7,14 +6,15 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::capture::{Backoff, EncodedFrame, FrameEncoder, ImageId, ScreenCapturer};
+use crate::viewers::Viewers;
 
 /// Handles the session layer reads frames/resolution from.
 pub struct Pipeline {
     pub resolution: watch::Receiver<Resolution>,
     pub frames: watch::Receiver<Option<EncodedFrame>>,
-    /// Requested encoder bitrate (kbps); the adaptive-bitrate loop writes it,
-    /// the encode loop applies it. 0 = leave at the codec default.
-    pub bitrate: Arc<AtomicU32>,
+    /// Sessions [`join`](Viewers::join) this while they stream. Without
+    /// viewers the loop parks and nothing is captured or encoded.
+    pub viewers: Arc<Viewers>,
     /// The host's displays (with the active one flagged); republished on switch.
     pub displays: watch::Receiver<Vec<DisplayInfo>>,
     /// Request a switch of the active capture to a display id.
@@ -34,6 +34,16 @@ const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(3);
 /// encodes every repeat: they are nearly free and carry the keyframe cadence.
 const JPEG_IDLE_REFRESH: Duration = Duration::from_secs(1);
 
+/// Keep capturing this long after the last viewer leaves (and after startup),
+/// so a page reload or a network blip resumes without restarting the stream.
+const PARK_AFTER: Duration = Duration::from_secs(5);
+/// While parked, how often to check whether the daemon is shutting down. A
+/// joining viewer wakes the loop at once.
+const PARKED_POLL: Duration = Duration::from_secs(1);
+/// Least time between keyframes forced for viewers: several joining at once,
+/// or one on a struggling link, must not turn the stream into all keyframes.
+const FORCED_KEYFRAME_GAP: Duration = Duration::from_millis(500);
+
 /// Start the capture→encode loop on a dedicated thread.
 ///
 /// Capturer and encoder are *built inside* the thread (platform handles are
@@ -45,6 +55,19 @@ const JPEG_IDLE_REFRESH: Duration = Duration::from_secs(1);
 /// launchd `KeepAlive` a hard exit would just be a crash loop. Until capture
 /// works the published resolution stays 0×0 and no frames flow.
 pub fn start<C, E>(
+    make_capturer: impl FnMut() -> anyhow::Result<C> + Send + 'static,
+    make_encoder: impl FnOnce() -> anyhow::Result<E> + Send + 'static,
+) -> anyhow::Result<Pipeline>
+where
+    C: ScreenCapturer,
+    E: FrameEncoder,
+{
+    start_parking_after(PARK_AFTER, make_capturer, make_encoder)
+}
+
+/// [`start`] with the park delay as a parameter, for tests.
+fn start_parking_after<C, E>(
+    park_after: Duration,
     mut make_capturer: impl FnMut() -> anyhow::Result<C> + Send + 'static,
     make_encoder: impl FnOnce() -> anyhow::Result<E> + Send + 'static,
 ) -> anyhow::Result<Pipeline>
@@ -60,13 +83,14 @@ where
     let (displays_tx, displays_rx) = watch::channel(Vec::<DisplayInfo>::new());
     let (select_tx, select_rx) = std::sync::mpsc::channel::<u32>();
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
-    let bitrate = Arc::new(AtomicU32::new(0));
+    let viewers = Viewers::new();
     let out = Outputs {
         resolution: resolution_tx,
         frames: frames_tx,
         displays: displays_tx,
         select: select_rx,
-        bitrate: Arc::clone(&bitrate),
+        viewers: Arc::clone(&viewers),
+        park_after,
     };
 
     std::thread::Builder::new()
@@ -116,7 +140,7 @@ where
     Ok(Pipeline {
         resolution: resolution_rx,
         frames: frames_rx,
-        bitrate,
+        viewers,
         displays: displays_rx,
         select_display: select_tx,
     })
@@ -128,7 +152,8 @@ struct Outputs {
     frames: watch::Sender<Option<EncodedFrame>>,
     displays: watch::Sender<Vec<DisplayInfo>>,
     select: std::sync::mpsc::Receiver<u32>,
-    bitrate: Arc<AtomicU32>,
+    viewers: Arc<Viewers>,
+    park_after: Duration,
 }
 
 /// Build a capturer, retrying with backoff until one works. `None` = every
@@ -189,15 +214,28 @@ fn stream<C: ScreenCapturer, E: FrameEncoder>(
     // again is the capturer's idle repeat.
     let mut prev_image: Option<ImageId> = None;
     let mut last_publish: Option<Instant> = None;
-    // Sessions subscribe to `frames` once their viewer has authenticated, so
-    // a rise in the receiver count is a viewer joining.
-    let mut viewers = out.frames.receiver_count();
+    let mut joins = out.viewers.joins();
+    let mut unwatched_since: Option<Instant> = None;
+    let mut last_forced: Option<Instant> = None;
     loop {
-        let now_viewers = out.frames.receiver_count();
-        if now_viewers > viewers {
+        // The display list goes stale while parked; republish on the way out.
+        let mut resumed = false;
+        if out.viewers.count() > 0 {
+            unwatched_since = None;
+        } else if unwatched_since.get_or_insert_with(Instant::now).elapsed() >= out.park_after {
+            if !park(capturer, out) {
+                return Ok(());
+            }
+            unwatched_since = None;
+            prev_image = None;
+            last_publish = None;
+            resumed = true;
+        }
+        let now_joins = out.viewers.joins();
+        if now_joins != joins {
+            joins = now_joins;
             capturer.viewer_joined();
         }
-        viewers = now_viewers;
 
         // Apply any pending display-switch requests (cheap, between
         // frames — and frames keep coming on a static screen, so this is
@@ -236,7 +274,7 @@ fn stream<C: ScreenCapturer, E: FrameEncoder>(
         // can change the set too), so the picker — and the injector, which
         // targets the active display — follow the video.
         let now_active = capturer.active_display();
-        if resized || now_active != active {
+        if resized || resumed || now_active != active {
             if now_active != active {
                 info!(
                     from = active,
@@ -258,10 +296,15 @@ fn stream<C: ScreenCapturer, E: FrameEncoder>(
             continue;
         }
 
-        // apply any adaptive-bitrate request (0 = leave at default)
-        let requested = out.bitrate.load(Ordering::Relaxed);
-        if requested != 0 {
-            encoder.set_bitrate(requested);
+        if let Some(kbps) = out.viewers.bitrate_kbps() {
+            encoder.set_bitrate(kbps);
+        }
+        if out.viewers.keyframe_wanted()
+            && last_forced.is_none_or(|at| at.elapsed() >= FORCED_KEYFRAME_GAP)
+        {
+            out.viewers.keyframe_coming();
+            last_forced = Some(Instant::now());
+            encoder.request_keyframe();
         }
         match encoder.encode(&raw) {
             // Rate control skipped this frame (software encoders do
@@ -283,6 +326,22 @@ fn stream<C: ScreenCapturer, E: FrameEncoder>(
             Err(e) => warn!(error = %e, "encode failed, skipping frame"),
         }
     }
+}
+
+/// Stop capturing until someone watches again. `false` = the daemon is
+/// shutting down.
+fn park<C: ScreenCapturer>(capturer: &mut C, out: &Outputs) -> bool {
+    info!("nobody is watching; screen capture paused");
+    capturer.pause();
+    // The next viewer must not be shown the screen as it was before.
+    let _ = out.frames.send(None);
+    while !out.viewers.wait(PARKED_POLL) {
+        if out.frames.is_closed() {
+            return false;
+        }
+    }
+    info!("a viewer connected; screen capture resumed");
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -307,7 +366,7 @@ mod tests {
     use super::*;
     use crate::capture::RawFrame;
     use bytes::Bytes;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeCapturer {
         frames_left: u32,
@@ -481,6 +540,7 @@ mod tests {
         /// platform capturer does when its display is unplugged).
         fall_back_after: Option<u32>,
         viewers_joined: Arc<AtomicUsize>,
+        pauses: Arc<AtomicUsize>,
         /// Completed `next_frame` calls, for tests that must know the
         /// pipeline loop has gone round (and so sampled its viewers).
         polls: Arc<AtomicUsize>,
@@ -524,6 +584,9 @@ mod tests {
         fn viewer_joined(&mut self) {
             self.viewers_joined.fetch_add(1, Ordering::SeqCst);
         }
+        fn pause(&mut self) {
+            self.pauses.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn idle_capturer() -> IdleCapturer {
@@ -533,6 +596,7 @@ mod tests {
             frames: 0,
             fall_back_after: None,
             viewers_joined: Arc::new(AtomicUsize::new(0)),
+            pauses: Arc::new(AtomicUsize::new(0)),
             polls: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -585,9 +649,8 @@ mod tests {
         );
     }
 
-    /// A viewer subscribing to frames (sessions do once authenticated)
-    /// reaches the capturer — how a capturer paused by the local user
-    /// learns to resume.
+    /// A viewer joining reaches the capturer — how a capturer paused by the
+    /// local user learns to resume.
     #[tokio::test]
     async fn a_joining_viewer_is_reported_to_the_capturer() {
         let joined = Arc::new(AtomicUsize::new(0));
@@ -605,18 +668,17 @@ mod tests {
         )
         .unwrap();
         // Two completed captures after this point mean the loop has started
-        // an iteration — and sampled the receiver count — since: with only
-        // the pipeline's own handle (not a viewer). Timing-free, unlike a
-        // sleep, which a stalled CI machine can outlast.
+        // an iteration — and looked for viewers — since. Timing-free, unlike
+        // a sleep, which a stalled CI machine can outlast.
         let mark = polls.load(Ordering::SeqCst);
         wait_until(|| polls.load(Ordering::SeqCst) >= mark + 2).await;
         assert_eq!(
             joined.load(Ordering::SeqCst),
             0,
-            "the pipeline's own handle counted as a viewer"
+            "a frame handle alone counted as a viewer"
         );
 
-        let _viewer = pipeline.frames.clone();
+        let _viewer = pipeline.viewers.join(4000);
         wait_until(|| joined.load(Ordering::SeqCst) == 1).await;
     }
 
@@ -649,6 +711,93 @@ mod tests {
         })
         .await
         .expect("switch not applied");
+    }
+
+    /// With nobody watching the loop must stop touching the screen, and a
+    /// viewer must bring it back at once — without first being shown the
+    /// image from before the pause.
+    #[tokio::test]
+    async fn unwatched_capture_parks_and_a_viewer_resumes_it() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let pauses = Arc::new(AtomicUsize::new(0));
+        let (polled, paused) = (Arc::clone(&polls), Arc::clone(&pauses));
+        let pipeline = start_parking_after(
+            Duration::from_millis(100),
+            move || {
+                Ok(IdleCapturer {
+                    polls: Arc::clone(&polled),
+                    pauses: Arc::clone(&paused),
+                    ..idle_capturer()
+                })
+            },
+            || Ok(FakeEncoder),
+        )
+        .unwrap();
+        let frames = pipeline.frames.clone();
+
+        for round in 1..=2 {
+            wait_until(|| pauses.load(Ordering::SeqCst) == round).await;
+            wait_until(|| frames.borrow().is_none()).await;
+            let parked_at = polls.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(polls.load(Ordering::SeqCst), parked_at, "still capturing");
+
+            let viewer = pipeline.viewers.join(4000);
+            wait_until(|| frames.borrow().is_some()).await;
+            // watched: keeps going well past the park delay
+            wait_until(|| polls.load(Ordering::SeqCst) >= parked_at + 30).await;
+            assert_eq!(pauses.load(Ordering::SeqCst), round);
+            drop(viewer);
+        }
+    }
+
+    /// Everything a viewer asks for reaches the encoder: the lowest bitrate,
+    /// and keyframes — but no more often than the forced-keyframe gap.
+    #[tokio::test]
+    async fn viewer_requests_reach_the_encoder() {
+        #[derive(Clone, Default)]
+        struct Asked {
+            kbps: Arc<AtomicUsize>,
+            keyframes: Arc<AtomicUsize>,
+        }
+        impl FrameEncoder for Asked {
+            fn codec(&self) -> Codec {
+                Codec::H264
+            }
+            fn encode(&mut self, _: &RawFrame) -> anyhow::Result<Bytes> {
+                Ok(Bytes::from_static(&[0, 0, 0, 1, 0x41])) // always a delta
+            }
+            fn set_bitrate(&mut self, kbps: u32) {
+                self.kbps.store(kbps as usize, Ordering::SeqCst);
+            }
+            fn request_keyframe(&mut self) {
+                self.keyframes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let asked = Asked::default();
+        let encoder = asked.clone();
+        let pipeline = start(|| Ok(idle_capturer()), move || Ok(encoder)).unwrap();
+
+        let _fast = pipeline.viewers.join(4000);
+        let mut slow = pipeline.viewers.join(700);
+        wait_until(|| asked.kbps.load(Ordering::SeqCst) == 700).await;
+        wait_until(|| asked.keyframes.load(Ordering::SeqCst) >= 1).await;
+
+        // An endlessly behind viewer asks with every one of ~100 frames/s.
+        let started = Instant::now();
+        let before = asked.keyframes.load(Ordering::SeqCst);
+        let mut frames = pipeline.frames.clone();
+        while started.elapsed() < Duration::from_millis(1200) {
+            frames.changed().await.unwrap();
+            let frame = frames.borrow_and_update().clone();
+            assert!(!slow.admit(&frame.expect("a frame")));
+        }
+        let forced = asked.keyframes.load(Ordering::SeqCst) - before;
+        let allowed = started.elapsed().as_millis() / FORCED_KEYFRAME_GAP.as_millis() + 1;
+        assert!(
+            (1..=allowed as usize).contains(&forced),
+            "{forced} keyframes forced, at most {allowed} expected"
+        );
     }
 
     struct CountingEncoder {
