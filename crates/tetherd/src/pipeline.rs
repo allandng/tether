@@ -815,16 +815,24 @@ mod tests {
         }
     }
 
-    /// ~100 idle repeats per second: JPEG re-sends the unchanged image about
-    /// once a second; H.264 encodes every repeat (keyframe cadence).
+    /// Idle repeats: JPEG re-sends the unchanged image about once a second;
+    /// H.264 encodes every repeat (keyframe cadence). Counted against the
+    /// captures made, not the clock, which a stalled CI machine outruns.
     #[tokio::test]
     async fn idle_repeats_are_throttled_for_jpeg_only() {
-        let mut counts = Vec::new();
+        const CAPTURES: usize = 40;
         for codec in [Codec::Jpeg, Codec::H264] {
             let encodes = Arc::new(AtomicUsize::new(0));
-            let counter = Arc::clone(&encodes);
+            let polls = Arc::new(AtomicUsize::new(0));
+            let (counter, polled) = (Arc::clone(&encodes), Arc::clone(&polls));
+            let started = Instant::now();
             let _pipeline = start(
-                || Ok(idle_capturer()),
+                move || {
+                    Ok(IdleCapturer {
+                        polls: Arc::clone(&polled),
+                        ..idle_capturer()
+                    })
+                },
                 move || {
                     Ok(CountingEncoder {
                         codec,
@@ -833,11 +841,22 @@ mod tests {
                 },
             )
             .unwrap();
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            counts.push(encodes.load(Ordering::SeqCst));
+            wait_until(|| polls.load(Ordering::SeqCst) >= CAPTURES).await;
+            let encoded = encodes.load(Ordering::SeqCst);
+            if codec == Codec::Jpeg {
+                // the first image, then at most one refresh a second
+                let allowed = 1 + started.elapsed().as_secs() as usize;
+                assert!(
+                    (1..=allowed).contains(&encoded),
+                    "JPEG encoded an unchanged image {encoded} times, at most {allowed} expected"
+                );
+            } else {
+                // the last capture may still be on its way to the encoder
+                assert!(
+                    encoded >= CAPTURES - 1,
+                    "H.264 skipped idle repeats ({encoded} encodes of {CAPTURES})"
+                );
+            }
         }
-        let (jpeg, h264) = (counts[0], counts[1]);
-        assert!(jpeg <= 2, "JPEG re-encoded an unchanged image {jpeg} times");
-        assert!(h264 >= 10, "H.264 skipped idle repeats ({h264} encodes)");
     }
 }

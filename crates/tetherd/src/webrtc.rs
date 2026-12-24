@@ -269,10 +269,11 @@ struct ActivePeer {
 type CtlSlot = Arc<OnceLock<Arc<RTCDataChannel>>>;
 
 /// Tell the controller why the host is about to close its session, and give
-/// the message a moment to get out: closing right after a send discards it.
-/// Bounded, as the controller may be long gone.
+/// the message time to get out: closing right after a send discards it, and it
+/// queues behind video already sent (up to ~1 MB, seconds on a slow link).
+/// Bounded, as the controller may be long gone. Hold no slot across this.
 async fn say_goodbye(ctl: &RTCDataChannel, reason: u8) {
-    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
         let bye = Message::SessionEnded(SessionEnded { reason }).encode();
         if ctl.send(&bye).await.is_ok() {
             while ctl.buffered_amount().await > 0 {
@@ -741,7 +742,8 @@ async fn attach_audio(
                     RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
                 )
             });
-            if !alive {
+            // or displaced, and only still connected to be told so
+            if !alive || !session_live(&authed) {
                 return;
             }
             let sample = Sample {
@@ -1044,8 +1046,8 @@ fn wire_bulk_channel(
             let authed_in = authed_in.clone();
             let file_in_tx = file_in_tx.clone();
             Box::pin(async move {
-                if !*authed_in.borrow() {
-                    return; // not authenticated yet — ignore
+                if !session_live(&authed_in) {
+                    return; // not authenticated yet, or already displaced
                 }
                 let Some(wire) = reassembler.lock().await.on_chunk(&msg.data) else {
                     return;
@@ -1173,6 +1175,12 @@ async fn await_authed(rx: &mut watch::Receiver<bool>) -> bool {
     }
 }
 
+/// Authenticated, and the ctl session (which owns the sending half of the
+/// gate) still runs: a displaced peer stays connected for its goodbye.
+fn session_live(authed: &watch::Receiver<bool>) -> bool {
+    *authed.borrow() && authed.has_changed().is_ok()
+}
+
 /// Resolve when the ctl session has ended: it owns the sending half of the
 /// auth gate for as long as it runs.
 async fn session_over(authed: &mut watch::Receiver<bool>) {
@@ -1281,6 +1289,16 @@ mod tests {
         assert_eq!(session_to_replace(&["a"], "c", 2, false), Some(0));
         // ...or all of them, and those are never ours to end
         assert_eq!(session_to_replace(&[], "c", 1, false), None);
+    }
+
+    #[test]
+    fn a_session_is_live_from_authentication_to_its_end() {
+        let (tx, rx) = watch::channel(false);
+        assert!(!session_live(&rx));
+        tx.send(true).unwrap();
+        assert!(session_live(&rx));
+        drop(tx); // the ctl task ended
+        assert!(!session_live(&rx));
     }
 
     #[test]
