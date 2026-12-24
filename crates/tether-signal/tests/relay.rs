@@ -22,7 +22,10 @@ const CONTROLLER_CAPS: Caps = Caps {
 };
 
 async fn start_server() -> SocketAddr {
-    let state = AppState::new(SECRET.into());
+    serve(AppState::new(SECRET.into())).await
+}
+
+async fn serve(state: std::sync::Arc<AppState>) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -462,4 +465,82 @@ async fn unsigned_host_is_refused_but_unsigned_controller_is_allowed() {
         Some(ServerMessage::Registered { .. }) => {}
         other => panic!("a fresh unpinned controller should register, got {other:?}"),
     }
+}
+
+/// A device that vanishes without closing its socket (sleep, lost network) must
+/// leave the directory; one that merely has nothing to say must not.
+#[tokio::test]
+async fn a_silent_device_is_dropped_and_a_quiet_one_kept() {
+    use std::time::Duration;
+    let addr = serve(AppState::with_keepalive(
+        SECRET.into(),
+        tether_signal::turn::IceConfig {
+            stun_urls: vec![],
+            turn_urls: vec![],
+            turn_secret: None,
+            turn_ttl: 60,
+        },
+        tether_signal::identity::IdentityStore::ephemeral(),
+        tether_signal::Keepalive {
+            ping: Duration::from_millis(100),
+            silence: Duration::from_millis(600),
+        },
+    ))
+    .await;
+    // Never read again after registering, so it answers no pings.
+    let (mut gone, nonce) = connect(addr).await;
+    register(&mut gone, &nonce, "sleeping-mac", HOST_CAPS).await;
+    // Keeps reading, which is all a client does to stay alive.
+    let (mut quiet, nonce) = connect(addr).await;
+    register(&mut quiet, &nonce, "phone", CONTROLLER_CAPS).await;
+
+    let ids = |m: ServerMessage| match m {
+        ServerMessage::Peers { peers } => {
+            let mut ids: Vec<String> = peers.into_iter().map(|p| p.device_id).collect();
+            ids.sort();
+            ids
+        }
+        other => panic!("expected Peers, got {other:?}"),
+    };
+    assert_eq!(
+        ids(recv(&mut quiet).await.unwrap()),
+        ["phone", "sleeping-mac"]
+    );
+    assert_eq!(ids(recv(&mut quiet).await.unwrap()), ["phone"]);
+    let still_open = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Some(Ok(m)) = quiet.next().await {
+            assert!(matches!(m, WsMessage::Ping(_)), "unexpected {m:?}");
+        }
+    })
+    .await;
+    assert!(still_open.is_err(), "a quiet but live device was dropped");
+}
+
+#[tokio::test]
+async fn a_connection_registers_one_device_only() {
+    let addr = start_server().await;
+    let (mut ws, nonce) = connect(addr).await;
+    register(&mut ws, &nonce, "phone", CONTROLLER_CAPS).await;
+    register_as(&mut ws, &nonce, "ghost", CONTROLLER_CAPS, None).await;
+    match recv_directed(&mut ws).await {
+        Some(ServerMessage::Error { code, .. }) => assert_eq!(code, ErrorCode::BadMessage),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    let (mut other, nonce) = connect(addr).await;
+    register(&mut other, &nonce, "tablet", CONTROLLER_CAPS).await;
+    let Some(ServerMessage::Peers { peers }) = recv(&mut other).await else {
+        panic!("expected Peers");
+    };
+    assert!(peers.iter().all(|p| p.device_id != "ghost"), "{peers:?}");
+}
+
+/// Oversized input is refused before the secret is even looked at.
+#[tokio::test]
+async fn an_oversized_message_closes_the_connection() {
+    let addr = start_server().await;
+    let (mut ws, _nonce) = connect(addr).await;
+    let _ = ws
+        .send(WsMessage::Text("x".repeat(1024 * 1024).into()))
+        .await;
+    assert!(recv(&mut ws).await.is_none());
 }

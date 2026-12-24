@@ -118,6 +118,8 @@ pub struct VtH264Encoder {
     /// increasing.
     last_pts_us: i64,
     last_keyframe: Option<Instant>,
+    /// A viewer can't decode deltas: make the next frame an IDR.
+    keyframe_requested: bool,
     /// Tag of the last frame submitted; outputs carrying another are stale.
     frame_tag: u64,
     rx: Receiver<Output>,
@@ -143,6 +145,7 @@ impl VtH264Encoder {
             epoch: Instant::now(),
             last_pts_us: -1,
             last_keyframe: None,
+            keyframe_requested: false,
             frame_tag: 0,
             rx,
             tx_raw: Box::into_raw(Box::new(tx)),
@@ -279,10 +282,13 @@ impl VtH264Encoder {
         self.last_pts_us
     }
 
-    /// Whether this frame must be an IDR because the last keyframe is too old.
+    /// Whether this frame must be an IDR: one was requested, or the last is
+    /// too old.
     fn keyframe_due(&self) -> bool {
-        self.last_keyframe
-            .is_some_and(|at| at.elapsed() >= self.keyframe_interval)
+        self.keyframe_requested
+            || self
+                .last_keyframe
+                .is_some_and(|at| at.elapsed() >= self.keyframe_interval)
     }
 }
 
@@ -401,6 +407,10 @@ impl FrameEncoder for VtH264Encoder {
         }
     }
 
+    fn request_keyframe(&mut self) {
+        self.keyframe_requested = true;
+    }
+
     fn encode(&mut self, frame: &RawFrame) -> anyhow::Result<Bytes> {
         let result: anyhow::Result<Bytes> = (|| {
             // The pixels VT reads. A capture pixel buffer goes in as-is (an
@@ -465,6 +475,7 @@ impl FrameEncoder for VtH264Encoder {
                 .map_err(|e| anyhow!("VT encode failed: {e}"))?;
             if au.keyframe {
                 self.last_keyframe = Some(Instant::now());
+                self.keyframe_requested = false;
             } else if force_keyframe {
                 warn!("VT ignored a forced keyframe request");
             }

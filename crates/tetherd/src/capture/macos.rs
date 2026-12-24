@@ -197,6 +197,12 @@ impl ScreenCapturer for SckCapturer {
     fn viewer_joined(&mut self) {
         self.driver.resume();
     }
+
+    /// Stops the ScreenCaptureKit stream, so macOS's recording indicator goes
+    /// away while nobody is watching.
+    fn pause(&mut self) {
+        self.driver.park();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +437,17 @@ impl<B: Backend> Driver<B> {
             self.paused = false;
             self.retry_at = Some(Instant::now());
         }
+    }
+
+    /// Nobody is watching: stop the stream and forget the last image. Asking
+    /// for the next frame starts a new stream, unless the local user stopped
+    /// capture — that still takes a [`Self::resume`].
+    fn park(&mut self) {
+        self.backend.stop();
+        self.awaiting_frame = None;
+        self.retry_at = None;
+        self.last = None;
+        self.last_emit = None;
     }
 
     fn lost(&mut self, reason: &str) {
@@ -1337,6 +1354,37 @@ mod tests {
         assert!(d.backend.running);
 
         // resume() without a pause is a no-op.
+        d.resume();
+        d.next_frame();
+        assert_eq!(d.backend.restarts.len(), 2);
+    }
+
+    #[test]
+    fn parking_stops_the_stream_and_the_next_frame_restarts_it() {
+        let (mut d, tx) = driver();
+        // Long enough that only a fresh frame, not a repeat, can end the wait.
+        d.idle_repeat = Duration::from_secs(5);
+        tx.send(frame(9, 8)).unwrap();
+        d.next_frame();
+        d.park();
+        assert!(!d.backend.running, "still capturing with nobody watching");
+        assert!(d.backend.restarts.is_empty());
+
+        let fresh = frame(3, 8);
+        tx.send(fresh.clone()).unwrap();
+        assert!(
+            d.next_frame().same_image(&fresh),
+            "showed the screen from before the pause"
+        );
+        assert_eq!(d.backend.restarts.len(), 1);
+
+        // Parking doesn't lift the local user's Stop Sharing.
+        d.idle_repeat = 40 * MS;
+        d.backend.user_stop = true;
+        d.next_frame();
+        d.park();
+        assert!(is_black(&d.next_frame()));
+        assert_eq!(d.backend.restarts.len(), 1);
         d.resume();
         d.next_frame();
         assert_eq!(d.backend.restarts.len(), 2);

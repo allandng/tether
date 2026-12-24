@@ -3,7 +3,11 @@
 // decoder is configured without a `description`. The codec string is derived
 // from the stream's own SPS so the profile always matches.
 
-/** NAL unit types present in an Annex B access unit. */
+/**
+ * NAL unit types in an Annex B access unit, up to and including the first
+ * slice. The slices are nearly all of the frame's bytes and share one type,
+ * so stopping there makes this free however large the frame is.
+ */
 export function nalTypes(annexB: Uint8Array): number[] {
   const types: number[] = [];
   for (let i = 0; i + 3 < annexB.length; i++) {
@@ -11,7 +15,11 @@ export function nalTypes(annexB: Uint8Array): number[] {
     const three = annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1;
     if (four || three) {
       const header = annexB[i + (four ? 4 : 3)];
-      if (header !== undefined) types.push(header & 0x1f);
+      if (header !== undefined) {
+        const type = header & 0x1f;
+        types.push(type);
+        if (type >= 1 && type <= 5) break;
+      }
       i += four ? 3 : 2;
     }
   }

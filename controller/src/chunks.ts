@@ -1,16 +1,15 @@
-// Frame chunking for the lossy WebRTC media channel.
+// Frame chunking for the WebRTC media and bulk channels.
 //
 // Browsers cap data-channel message sizes (64 KiB is the universally safe
-// bound), and frames ride an unordered, no-retransmit channel so they can't
-// head-of-line-block input. Each chunk carries an 8-byte LE header:
+// bound). Frames ride their own channel so they can't head-of-line-block
+// input. Each chunk carries an 8-byte LE header:
 //
 //   [ u32 frame_seq ][ u16 chunk_idx ][ u16 chunk_count ] [ slice bytes... ]
 //
 // over slices of the *complete tether wire message* (the FrameData encoding,
-// untouched). The reassembler is latest-wins: a chunk from a newer frame
-// discards any partial older frame, and a lost chunk simply drops that frame
-// — the tether protocol already tolerates seq gaps. The Rust side mirrors
-// this format in tetherd's webrtc module.
+// untouched). The channels are reliable and ordered; the reassembler is
+// latest-wins all the same: a chunk from a newer frame discards any partial
+// older one. The Rust side mirrors this format in tetherd's webrtc module.
 
 // 16 KiB per message is the safe interop bound for data channels; larger
 // messages are dropped silently by some receivers (webrtc-rs at 64 KiB).

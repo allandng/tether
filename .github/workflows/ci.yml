@@ -50,12 +50,12 @@ jobs:
           capture::tests:: capture::macos::tests:: capture::pixel_buffer::tests::
           clipboard::tests:: config::
           control:: encode::tests:: encode::yuv:: files:: input::macos::tests::
-          keymap:: macos_perms:: pipeline:: webrtc::
+          keymap:: macos_perms:: pipeline:: viewers:: webrtc::
       # e2e_fake is left out: its ≥15 fps gate is CPU-bound in a debug build
       # (synthetic fill + JPEG per frame) and the hosted macOS VM measures
       # ~7.5 fps. The Windows job still gates on it; run it locally on a Mac.
       - name: Test (tetherd integration, fake capture + loopback)
-        run: cargo test -p tetherd --locked --test connection --test webrtc_e2e
+        run: cargo test -p tetherd --locked --test connection --test webrtc_e2e --test webrtc_sessions
 
   rust-windows:
     # tetherd's Windows backend (DXGI capture, SendInput, WASAPI) via the

@@ -385,6 +385,21 @@ impl ScreenCapturer for DxgiCapturer {
     fn active_display(&self) -> u32 {
         self.display_id
     }
+
+    /// Releases the duplication and its GPU device; `next_frame` rebuilds it.
+    fn pause(&mut self) {
+        self.dup = None;
+        // Black at the same size until the first new image, so the idle
+        // repeat keeps frames moving if the duplication can't be rebuilt yet.
+        if let Some(desktop) = &mut self.desktop {
+            desktop.bgra.fill(0);
+        }
+        self.composed = None;
+        self.pointer = Pointer::default();
+        self.last_emit = None;
+        self.next_due = None;
+        self.lost_since = None;
+    }
 }
 
 impl DxgiCapturer {

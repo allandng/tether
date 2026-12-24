@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CAP_CAN_HOST,
   Codec,
+  HOST_BUSY,
   PROTOCOL_VERSION,
   Role,
+  SESSION_REPLACED,
   decodeMessage,
   encodeFrameData,
   encodeHello,
@@ -24,7 +26,7 @@ function makeSession(token: string | null = null) {
     onFileMessage: vi.fn(),
     onPairingRequired: vi.fn(),
     onPairingFailed: vi.fn(),
-    onProtocolError: vi.fn(),
+    onEnd: vi.fn(),
   } satisfies SessionEvents;
   const auth: AuthContext = {
     deviceId: "dev1",
@@ -118,7 +120,7 @@ describe("ProtocolSession auth flow", () => {
       const stalled = makeSession(null);
       stalled.session.start();
       vi.advanceTimersByTime(10_001);
-      expect(stalled.events.onProtocolError).toHaveBeenCalledWith("handshake timed out");
+      expect(stalled.events.onEnd).toHaveBeenCalledWith("the host stopped responding", false);
 
       // The user may leave the app to read the code off the host (and iOS may
       // freeze the page meanwhile): the prompt must still be live on return.
@@ -127,7 +129,7 @@ describe("ProtocolSession auth flow", () => {
       session.onMessage(hostHello());
       session.onMessage(authResult(false));
       vi.advanceTimersByTime(120_000);
-      expect(events.onProtocolError).not.toHaveBeenCalled();
+      expect(events.onEnd).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -137,7 +139,7 @@ describe("ProtocolSession auth flow", () => {
     const { session, events } = makeSession();
     session.start();
     session.onMessage(encodeResolution({ width: 1, height: 1 }));
-    expect(events.onProtocolError).toHaveBeenCalled();
+    expect(events.onEnd).toHaveBeenCalled();
   });
 
   it("dispatches frames/resolution only once connected", () => {
@@ -164,5 +166,50 @@ describe("ProtocolSession auth flow", () => {
     session.onMessage(authResult(true));
     session.sendInput({ type: "input", kind: "mousemove", x: 1, y: 2 });
     expect(lastType(sent)).toBe("input");
+  });
+
+  it("stops for good when another device takes over, but not when the host is busy", () => {
+    const ended = (reason: number) => new Uint8Array([2, 0, 0, 0, 0x13, reason]);
+    const connected = makeSession("t");
+    connected.session.start();
+    connected.session.onMessage(hostHello());
+    connected.session.onMessage(authResult(true));
+    connected.session.onMessage(ended(SESSION_REPLACED));
+    expect(connected.events.onEnd).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("another device"), true);
+    expect(connected.session.connected).toBe(false);
+
+    // Turned away before the auth result.
+    const refused = makeSession("t");
+    refused.session.start();
+    refused.session.onMessage(hostHello());
+    refused.session.onMessage(ended(HOST_BUSY));
+    expect(refused.events.onEnd).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("busy"), false);
+  });
+
+  it("says nothing once closed", () => {
+    vi.useFakeTimers();
+    try {
+      const { session, events } = makeSession("t");
+      session.start();
+      session.close();
+      vi.advanceTimersByTime(60_000);
+      session.onMessage(hostHello());
+      session.onMessage(new Uint8Array([2, 0, 0, 0, 0x13, SESSION_REPLACED]));
+      expect(events.onEnd).not.toHaveBeenCalled();
+      expect(events.onConnected).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a double tap on Pair spends the one-time code once", async () => {
+    const { session, sent } = makeSession(null);
+    session.start();
+    session.onMessage(hostHello());
+    session.onMessage(authResult(false));
+    const before = sent.length;
+    await Promise.all([session.submitPairingCode("ABCD-EFGH"), session.submitPairingCode("ABCD-EFGH")]);
+    expect(sent.length).toBe(before + 1);
+    expect(lastType(sent)).toBe("pair_request");
   });
 });

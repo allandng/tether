@@ -198,8 +198,17 @@ differs.
   to back). Plus an Opus audio track when the host runs with `--audio` and the
   controller's offer has its `recvonly` audio m-line. Media is
   DTLS/SRTP-encrypted end to end; the signal server sees only SDP/ICE. The
-  session ends when the peer connection fails or closes (~30 s after a
-  controller vanishes), releasing its controller slot.
+  session ends when the controller says it is leaving, or when the peer
+  connection fails or closes (~30 s after a controller vanishes), releasing its
+  controller slot. It does not end with the signaling connection: the host
+  reconnects to the signal server on its own, and each side drops a signaling
+  link that has gone silent. When every slot is taken, a new offer displaces
+  the longest-connected WebRTC controller, which is told why
+  (`SessionEnded`).
+
+Each authenticated session joins a registry (`viewers.rs`) that tells the
+capture pipeline how many are watching (none for 5 s parks it), which bitrate
+the slowest can take, and when one needs a keyframe.
 
 Signaling flow: controller and host both `Register` with the signal server (one
 shared `--secret`; hosts also send their `os`, echoed in the `Peers`
@@ -225,7 +234,7 @@ transports via `handle_auth_message`):
 
 An armed pairing code turns the gate on, even for a host with no paired
 devices yet. A refused controller gets 90 s to enter the code on either
-transport.
+transport; a wrong code leaves the session open for a newly armed one.
 
 The media/bulk pumps and the audio track stay gated until the control channel
 authenticates, so an unpaired peer never receives frames, clipboard, audio or

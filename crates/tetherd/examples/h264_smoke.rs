@@ -170,7 +170,7 @@ impl Stats {
 }
 
 /// User + system CPU time consumed by this process so far.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn cpu_time() -> Option<std::time::Duration> {
     let usage = rusage()?;
     let tv = |t: libc::timeval| {
@@ -180,13 +180,13 @@ fn cpu_time() -> Option<std::time::Duration> {
     Some(tv(usage.ru_utime) + tv(usage.ru_stime))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn peak_rss_mib() -> Option<u64> {
     // macOS reports ru_maxrss in bytes (Linux: KiB).
     Some(rusage()?.ru_maxrss as u64 / (1024 * 1024))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn rusage() -> Option<libc::rusage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage fills the struct it is given; RUSAGE_SELF is valid.

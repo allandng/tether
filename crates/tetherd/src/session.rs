@@ -51,6 +51,7 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, state: ServerState) -> any
         return Err(e);
     }
 
+    let mut viewer = state.viewers.join(state.bitrate_ceiling_kbps);
     let mut frames = state.frames.clone();
     let mut resolution = state.resolution.clone();
     let current_resolution = *resolution.borrow_and_update();
@@ -90,7 +91,8 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, state: ServerState) -> any
                     bail!("frame source closed");
                 }
                 let frame = frames.borrow_and_update().clone();
-                if let Some(f) = frame {
+                // A socket slower than the stream skips frames (latest wins).
+                if let Some(f) = frame.filter(|f| viewer.admit(f)) {
                     let msg = Message::FrameData(FrameData {
                         codec: f.codec,
                         seq: f.seq,
@@ -273,12 +275,17 @@ pub fn handle_auth_message(
                     Some(Message::PairResult(PairResult { ok: true, token })),
                     AuthDecision::Proceed,
                 ),
+                // The session stays open for the next code (within the auth
+                // deadline). Ending it would add no protection: the code is
+                // spent and the lockout is host-wide, so a guess costs the
+                // same either way, while over WebRTC the close would overtake
+                // this reply and leave the user with no idea what happened.
                 Ok(_) => (
                     Some(Message::PairResult(PairResult {
                         ok: false,
                         token: String::new(),
                     })),
-                    AuthDecision::Reject,
+                    AuthDecision::Continue,
                 ),
                 Err(e) => {
                     warn!(error = %e, "pairing verification error");

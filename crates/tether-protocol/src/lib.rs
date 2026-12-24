@@ -57,7 +57,15 @@ mod msg_type {
     pub const FILE_CHUNK: u8 = 0x10;
     pub const FILE_END: u8 = 0x11;
     pub const FILE_REQUEST: u8 = 0x12;
+    pub const SESSION_ENDED: u8 = 0x13;
 }
+
+/// `SessionEnded` reason: another controller took this one's place.
+pub const SESSION_REPLACED: u8 = 1;
+/// `SessionEnded` reason: every controller slot is taken.
+pub const HOST_BUSY: u8 = 2;
+/// `SessionEnded` reason, from a controller: its user left.
+pub const CONTROLLER_LEFT: u8 = 3;
 
 /// Longest file name a `FileOffer` may carry (bytes, UTF-8). Every common
 /// filesystem caps a single path component at 255.
@@ -403,6 +411,17 @@ pub struct FileRequest {
     pub path: String,
 }
 
+/// Sent right before closing the session on purpose, by either side. A
+/// controller that hears nothing assumes a network problem and reconnects;
+/// without this, two devices would keep taking the host from each other. A
+/// host that hears nothing over WebRTC (a browser's close doesn't reach it)
+/// keeps the slot and the capture going until ICE gives up, ~30 s.
+/// Reasons this build doesn't know are passed through, not rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEnded {
+    pub reason: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Hello(Hello),
@@ -423,6 +442,7 @@ pub enum Message {
     FileChunk(FileChunk),
     FileEnd(FileEnd),
     FileRequest(FileRequest),
+    SessionEnded(SessionEnded),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -558,6 +578,10 @@ impl Message {
                 buf.put_u32_le(f.transfer_id);
                 buf.put_u8(f.status as u8);
             }
+            Message::SessionEnded(s) => {
+                buf.put_u8(msg_type::SESSION_ENDED);
+                buf.put_u8(s.reason);
+            }
             Message::FileRequest(f) => {
                 debug_assert!(f.path.len() <= MAX_FILE_PATH_LEN);
                 buf.put_u8(msg_type::FILE_REQUEST);
@@ -575,6 +599,7 @@ impl Message {
             Message::FrameData(f) => 14 + f.payload.len(),
             Message::FileChunk(f) => 9 + f.data.len(),
             Message::FileRequest(f) => 5 + f.path.len(),
+            Message::SessionEnded(_) => 2,
             _ => 64,
         }
     }
@@ -620,6 +645,10 @@ impl Message {
             msg_type::FILE_CHUNK => Message::FileChunk(decode_file_chunk(payload, msg_type)?),
             msg_type::FILE_END => Message::FileEnd(decode_file_end(payload, msg_type)?),
             msg_type::FILE_REQUEST => Message::FileRequest(decode_file_request(payload, msg_type)?),
+            msg_type::SESSION_ENDED => match payload {
+                [reason] => Message::SessionEnded(SessionEnded { reason: *reason }),
+                _ => return Err(DecodeError::BadLength(msg_type)),
+            },
             other => {
                 return Ok(Decoded::Unknown {
                     msg_type: other,
@@ -1166,6 +1195,7 @@ mod tests {
                 transfer_id: 7,
                 status: FileStatus::Cancelled,
             }),
+            Message::SessionEnded(SessionEnded { reason: 0xFF }),
             Message::FileRequest(FileRequest {
                 transfer_id: 9,
                 path: "C:/Users/me/Desktop/notes.txt".into(),
@@ -1439,6 +1469,16 @@ mod tests {
             &request.encode()[..],
             &[7, 0, 0, 0, 0x12, 1, 0, 0, 0, 0x2F, 0x61]
         );
+    }
+
+    #[test]
+    fn session_ended_vector() {
+        let ended = Message::SessionEnded(SessionEnded {
+            reason: SESSION_REPLACED,
+        });
+        assert_eq!(&ended.encode()[..], &[2, 0, 0, 0, 0x13, 1]);
+        assert!(Message::decode(&[1, 0, 0, 0, 0x13]).is_err());
+        assert!(Message::decode(&[3, 0, 0, 0, 0x13, 1, 1]).is_err());
     }
 
     #[test]

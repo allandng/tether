@@ -87,9 +87,27 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, server::router(state))
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             info!("shutting down");
         })
         .await?;
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM from `docker stop` and service managers. In a container
+/// this process is PID 1, which the kernel only signals for signals it handles:
+/// ignoring SIGTERM there means a ten-second hang and then a SIGKILL.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

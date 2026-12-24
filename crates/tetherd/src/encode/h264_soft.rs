@@ -51,6 +51,8 @@ pub struct OpenH264Encoder {
     bitrate_bps: u32,
     yuv: I420,
     last_keyframe: Option<Instant>,
+    /// A viewer can't decode deltas: make the next frame an IDR.
+    keyframe_requested: bool,
     dims: (usize, usize),
 }
 
@@ -80,6 +82,7 @@ impl OpenH264Encoder {
             bitrate_bps,
             yuv: I420::default(),
             last_keyframe: None,
+            keyframe_requested: false,
             dims: (0, 0),
         })
     }
@@ -117,6 +120,10 @@ impl FrameEncoder for OpenH264Encoder {
         }
     }
 
+    fn request_keyframe(&mut self) {
+        self.keyframe_requested = true;
+    }
+
     fn encode(&mut self, frame: &RawFrame) -> anyhow::Result<Bytes> {
         let (w, h) = (frame.width as usize, frame.height as usize);
         let scale = if w > MAX_W || h > MAX_H { 2 } else { 1 };
@@ -130,11 +137,14 @@ impl FrameEncoder for OpenH264Encoder {
             self.dims = dims;
             self.bitrate_bps = 0;
             self.last_keyframe = Some(Instant::now());
+            self.keyframe_requested = false;
         }
-        if self
-            .last_keyframe
-            .is_none_or(|at| at.elapsed() >= KEYFRAME_INTERVAL)
+        if self.keyframe_requested
+            || self
+                .last_keyframe
+                .is_none_or(|at| at.elapsed() >= KEYFRAME_INTERVAL)
         {
+            self.keyframe_requested = false;
             if self.last_keyframe.is_some() {
                 self.encoder.force_intra_frame();
             }
@@ -212,6 +222,13 @@ mod tests {
         }
         enc.set_bitrate(800); // live rate change must not disturb the stream
         let au = enc.encode(&frame(320, 240, 9)).unwrap();
+        assert!(!nal_types(&au).contains(&5));
+        // a viewer that lost the thread gets an IDR at once, and only one
+        enc.request_keyframe();
+        let au = enc.encode(&frame(320, 240, 10)).unwrap();
+        let types = nal_types(&au);
+        assert!(types.contains(&7) && types.contains(&5), "{types:?}");
+        let au = enc.encode(&frame(320, 240, 11)).unwrap();
         assert!(!nal_types(&au).contains(&5));
         // a resolution change restarts with a decodable IDR
         let au = enc.encode(&frame(640, 360, 0)).unwrap();

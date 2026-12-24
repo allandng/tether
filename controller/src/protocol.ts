@@ -74,7 +74,15 @@ const enum MsgType {
   FileChunk = 0x10,
   FileEnd = 0x11,
   FileRequest = 0x12,
+  SessionEnded = 0x13,
 }
+
+/** SessionEnded reason: another controller took this one's place. */
+export const SESSION_REPLACED = 1;
+/** SessionEnded reason: every controller slot is taken. */
+export const HOST_BUSY = 2;
+/** SessionEnded reason, from a controller: its user left. */
+export const CONTROLLER_LEFT = 3;
 
 export const MAX_AUTH_FIELD_LEN = 512;
 
@@ -155,6 +163,12 @@ export interface AuthResult {
   ok: boolean;
 }
 
+/** Sent right before closing the session on purpose, by either side. */
+export interface SessionEnded {
+  type: "session_ended";
+  reason: number;
+}
+
 export interface DisplayInfo {
   id: number;
   width: number;
@@ -231,6 +245,7 @@ export type Message =
   | PairResult
   | Auth
   | AuthResult
+  | SessionEnded
   | Displays
   | SelectDisplay;
 
@@ -493,6 +508,8 @@ export function encodeMessage(m: Message): Uint8Array {
       return encodeFileEnd(m);
     case "file_request":
       return encodeFileRequest(m);
+    case "session_ended":
+      return encodeSessionEnded(m);
     case "host_info":
     case "pair_result":
     case "auth_result":
@@ -500,6 +517,10 @@ export function encodeMessage(m: Message): Uint8Array {
       // host→controller only; the controller never sends these
       throw new Error(`controller does not send ${m.type}`);
   }
+}
+
+export function encodeSessionEnded(m: Omit<SessionEnded, "type">): Uint8Array {
+  return new Uint8Array([2, 0, 0, 0, MsgType.SessionEnded, m.reason]);
 }
 
 /** Decode one complete message (WebSocket: one per binary frame). */
@@ -590,6 +611,10 @@ export function decodeMessage(data: ArrayBuffer | Uint8Array): DecodeResult {
     case MsgType.AuthResult: {
       if (payloadLen !== 1) return corrupt("bad AuthResult length");
       return ok({ type: "auth_result", ok: view.getUint8(5) !== 0 });
+    }
+    case MsgType.SessionEnded: {
+      if (payloadLen !== 1) return corrupt("bad SessionEnded length");
+      return ok({ type: "session_ended", reason: view.getUint8(5) });
     }
     case MsgType.Displays: {
       if (payloadLen < 1) return corrupt("empty Displays");

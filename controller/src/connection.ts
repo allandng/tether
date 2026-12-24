@@ -55,7 +55,20 @@ export interface Transport {
   /** Date.now() of the last message received on any channel (0 before the
    * first): the evidence that the link is alive (lifecycle.ts). */
   readonly lastRxAt: number;
+  /** null where the transport can't tell (LAN), or can't yet. */
+  linkStats(): Promise<LinkStats | null>;
 }
+
+/** How the media reaches us, for the status line. */
+export interface LinkStats {
+  /** Relayed through TURN rather than peer to peer. */
+  relayed: boolean;
+  rttMs: number | null;
+}
+
+/** Give up on an attempt that hasn't opened a channel to the host by now. The
+ * browser's own limits are minutes, or none. */
+export const CONNECT_TIMEOUT_MS = 20_000;
 
 /** Pause file data while this much is queued unsent on the transport. */
 export const FILE_HIGH_WATER = 1024 * 1024;
@@ -63,6 +76,7 @@ export const FILE_HIGH_WATER = 1024 * 1024;
 export class TetherConnection implements Transport {
   private ws: WebSocket | null = null;
   private session: ProtocolSession | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   lastRxAt = 0;
 
   constructor(
@@ -103,7 +117,7 @@ export class TetherConnection implements Transport {
         onFileMessage: (m) => this.events.onFileMessage(m),
         onPairingRequired: () => this.events.onPairingRequired(),
         onPairingFailed: () => this.events.onPairingFailed(),
-        onProtocolError: (detail) => this.fail(detail, true),
+        onEnd: (detail, fatal) => this.fail(detail, fatal),
       },
       (bytes) => {
         if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(bytes);
@@ -112,15 +126,22 @@ export class TetherConnection implements Transport {
     );
     this.session = session;
 
-    ws.onopen = () => session.start();
+    this.connectTimer = setTimeout(
+      () => this.fail(`no answer from ${hostPort}`),
+      CONNECT_TIMEOUT_MS,
+    );
+    ws.onopen = () => {
+      this.clearConnectTimer(); // the session's own handshake timer takes over
+      session.start();
+    };
     ws.onmessage = (event: MessageEvent) => {
       this.lastRxAt = Date.now();
       if (event.data instanceof ArrayBuffer) session.onMessage(event.data);
     };
     ws.onclose = () => {
       if (this.ws === ws) {
-        this.ws = null;
-        this.events.onStatus("closed");
+        const wasUp = this.session?.connected ?? false;
+        this.fail(wasUp ? "connection lost" : `can't reach ${hostPort}`);
       }
     };
   }
@@ -161,10 +182,21 @@ export class TetherConnection implements Transport {
     void this.session?.submitPairingCode(code);
   }
 
+  linkStats(): Promise<LinkStats | null> {
+    return Promise.resolve(null);
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer) clearTimeout(this.connectTimer);
+    this.connectTimer = null;
+  }
+
   close(): void {
     const ws = this.ws;
     this.ws = null;
+    this.session?.close();
     this.session = null;
+    this.clearConnectTimer();
     if (ws) {
       ws.onclose = null;
       ws.close();

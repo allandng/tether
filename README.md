@@ -60,7 +60,7 @@ cd controller; npm install; npm run dev                            # terminal 3
 3. Tap the machine in the list and enter the pairing code that `tetherd`
    printed.
 
-The pairing code is valid for 5 minutes. For a new one, run
+The pairing code is valid for 5 minutes and for one try. For a new one, run
 `./target/release/tetherd pair` while the host is running.
 
 To connect from a phone or another network, [deploy the signal
@@ -209,7 +209,8 @@ Limits:
    tetherd pair
    ```
 2. Connect from the controller and enter the code when it asks. The code is
-   valid for 5 minutes.
+   valid for 5 minutes and for one try: after a typo, run `tetherd pair` again
+   and enter the new code in the same prompt.
 
 The host then issues a per-device token, stored in the browser and valid for
 90 days, so later connects need no code. The pairing proof is bound to the DTLS
@@ -344,6 +345,14 @@ may clear a browser tab's settings and pairings after a week unused.
 
 - **Machine list:** every host on your signal server, with a platform badge
   and live online/offline state. Paired hosts connect in one tap.
+- **Connection problems:** a card over the screen says what is wrong (wrong
+  secret, signal server or host not answering, host busy, no network path) and
+  counts down to the next attempt. Try now skips the wait; Settings lets you
+  fix the address or secret in place. A running session doesn't need the
+  signal server, so restarting that server doesn't interrupt it.
+- **Status line:** frame rate, resolution, `direct` or `relayed` (through
+  TURN) and the network round trip. On the LAN transport it shows the frame's
+  age in place of the last two.
 - **Clipboard:** text syncs both ways. Pasting on the controller (Cmd/Ctrl+V,
   or Paste on a phone) sends this device's clipboard to the host, then the
   paste keystroke. Host copies arrive automatically where the browser allows
@@ -357,13 +366,21 @@ may clear a browser tab's settings and pairings after a week unused.
   Windows and macOS hosts. On macOS it uses the Screen Recording grant (no
   microphone permission). Not available over the LAN transport.
 - **Keyboard:** when you control a Windows PC from a Mac, iPhone or iPad, Cmd
-  acts as Ctrl (Cmd+C copies). Ctrl still works too.
+  acts as Ctrl (Cmd+C copies). Ctrl still works too. In fullscreen, Chrome and
+  Edge on a computer also pass on shortcuts they normally keep, such as
+  Cmd/Ctrl+W and Alt+Tab. Hold Esc to leave fullscreen there.
 
 ### Multiple monitors and controllers
 
 - `--max-controllers N` (default 1) lets several paired devices view and
   control at once, shared across both transports. Input from all of them
   interleaves into the host.
+- When the host is full, a device that connects through the signal server takes
+  the place of the one connected longest. That one is told so and stops
+  reconnecting; tap Connect again to take the host back. LAN sessions are never
+  displaced, so a host full of those answers that it is busy.
+- One browser holds one session at a time: connecting in a second tab ends the
+  first tab's session.
 - If the host has multiple displays, a picker appears in the controller bar.
   Switching is shared: everyone sees the chosen display.
 
@@ -379,6 +396,12 @@ tetherd --signal wss://tether.example.com/ws --secret <shared-secret> --codec h2
 - **Adaptive bitrate:** with `--codec h264`, the host adapts the encoder
   bitrate to WebRTC send-buffer pressure (AIMD between 600 kbps and the
   `--bitrate-kbps` ceiling).
+- **Several viewers** share one encoder, which runs at the rate the slowest of
+  them can take. A viewer that joins or falls behind gets a fresh keyframe
+  right away.
+- **Idle:** 5 seconds after the last viewer leaves, the host stops capturing
+  and encoding until someone connects. On a Mac the screen-recording indicator
+  goes out too.
 - On a Mac, H.264 is capped at 4096×2304. Larger displays are streamed scaled
   down, because beyond that VideoToolbox drops to a slow software encoder.
 
@@ -623,6 +646,19 @@ OS, clipboard text is only logged, and uploads go to a temp dir. The iOS
 Simulator pass used it on a machine whose real mouse and keyboard must not be
 touched.
 
+To try the machine list, WebRTC and pairing as well, run it with a local signal
+server:
+
+```sh
+cargo run -p tether-signal -- --secret dev
+cargo run -p tetherd --example fake_host -- --signal ws://127.0.0.1:7879/ws --secret dev --pair --state-dir /tmp/fake_host
+cd controller && npm run dev     # Settings: signal server 127.0.0.1:7879, secret dev
+```
+
+`--state-dir` keeps the host's identity and pairings across restarts; without
+it a running signal server refuses the restarted host as an impostor.
+`--max-controllers` works as in `tetherd`.
+
 ## Status
 
 | Phase | Scope | State | Details |
@@ -646,7 +682,16 @@ end on a single machine, including connecting while the display is asleep
 (input wakes it). Phase 12 ran the host hands-on on a real Mac and the
 controller in the iOS Simulator.
 
+After phase 12, a pass over the whole system reworked how sessions start, end
+and recover: connection problems are explained on screen, sessions survive a
+signal-server restart, devices no longer fight over a host, and the host stops
+capturing when nobody watches. It was checked with a synthetic host and desktop
+Chromium. The macOS and Windows capture changes have had no hands-on run yet.
+
 ### Still needs a person
+
+- **Idle capture:** on a real Mac and a real Windows PC, leave a session, wait
+  for the capture to stop, and connect again.
 
 - **Real devices:** an iPhone/iPad pass, and a display switch on real
   multi-monitor hardware.

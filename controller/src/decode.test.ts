@@ -15,6 +15,8 @@ describe("annex b parsing", () => {
   it("extracts nal types", () => {
     expect(nalTypes(keyframeAu)).toEqual([7, 8, 5]);
     expect(nalTypes(deltaAu)).toEqual([1]);
+    // the first slice settles it: the picture data after it isn't scanned
+    expect(nalTypes(new Uint8Array([...deltaAu, ...deltaAu]))).toEqual([1]);
   });
 
   it("detects keyframes", () => {

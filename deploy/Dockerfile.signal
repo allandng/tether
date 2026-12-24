@@ -1,7 +1,7 @@
 # Build image for tether-signal only.
 #
-# tetherd is *not* in this image and cannot be: it links ScreenCaptureKit,
-# VideoToolbox and AppKit, so it only builds on macOS. `cargo build -p
+# tetherd is *not* in this image: it captures a macOS or Windows desktop, and
+# its Linux build is a stub for tests. `cargo build -p
 # tether-signal` resolves the whole workspace's dependency graph (including
 # tetherd's Apple crates, which is why the workspace manifests must all be
 # present below) but compiles only the selected package, so the Apple crates are
